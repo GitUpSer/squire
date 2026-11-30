@@ -90,6 +90,7 @@ class StateRequest(StrictModel):
 class ClaimRequest(StrictModel):
     tenant_id: str = Field(min_length=1, max_length=100)
     operation_id: str = Field(min_length=8, max_length=200)
+    renew_expired: bool = False
 
 
 class GroupSettings(StrictModel):

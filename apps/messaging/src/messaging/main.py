@@ -156,7 +156,7 @@ def runtime(req: RuntimeRegistration, db: Session = Depends(session, scope="func
 
 @app.post("/v1/control/groups/claims", dependencies=[Depends(control)])
 def claim(req: ClaimRequest, db: Session = Depends(session, scope="function")):
-    result = create_group_claim(db, req.tenant_id, req.operation_id)
+    result = create_group_claim(db, req.tenant_id, req.operation_id, renew_expired=req.renew_expired)
     result["command"] = "!squire claim " + result["nonce"]
     return result
 

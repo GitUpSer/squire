@@ -302,7 +302,7 @@ def tenant_status(db: Session, tenant_id: str) -> dict:
     return result
 
 
-def create_group_claim(db: Session, tenant_id: str, operation_id: str) -> dict:
+def create_group_claim(db: Session, tenant_id: str, operation_id: str, *, renew_expired: bool = False) -> dict:
     tenant = lock_tenant(db, tenant_id)
     if not eligible(tenant):
         raise HTTPException(403, "tenant not active")
@@ -312,6 +312,17 @@ def create_group_claim(db: Session, tenant_id: str, operation_id: str) -> dict:
     existing = db.exec(select(GroupClaim).where(GroupClaim.operation_id == operation_id)).first()
     if existing and existing.tenant_id != tenant_id:
         raise HTTPException(409, "operation belongs to another tenant")
+    if renew_expired:
+        if (not existing or existing.state != "pending" or existing.expires_at > now()
+            or any(value is not None for value in (existing.group_hash, existing.group_enc,
+                existing.owner_hash, existing.administrator_hash, existing.binding_id))):
+            raise HTTPException(409, "only an expired unscoped pending claim can be renewed")
+        # Preserve the claim and imported binding; ordinary retries never rotate a nonce.
+        nonce = secrets.token_urlsafe(18)
+        existing.nonce_hash = digest("group-claim", nonce)
+        existing.nonce_enc = seal(nonce, "claim:" + existing.id)
+        existing.expires_at = now() + settings().group_claim_ttl_seconds
+        db.add(existing)
     if existing:
         return {"claim_id": existing.id, "nonce": open_sealed(existing.nonce_enc, "claim:"+existing.id), "expires_at": existing.expires_at, "state": existing.state}
     groups = db.exec(select(func.count()).select_from(Binding).where(Binding.tenant_id == tenant_id, Binding.kind == "group", Binding.active == True)).one()
