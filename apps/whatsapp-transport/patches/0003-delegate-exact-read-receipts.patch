@@ -1,0 +1,164 @@
+diff --git a/cmd/wacli/chats.go b/cmd/wacli/chats.go
+index 9cfdd77..946ddcd 100644
+--- a/cmd/wacli/chats.go
++++ b/cmd/wacli/chats.go
+@@ -32,6 +32,7 @@ func newChatsCmd(flags *rootFlags) *cobra.Command {
+ 	cmd.AddCommand(newChatsMuteCmd(flags))
+ 	cmd.AddCommand(newChatsUnmuteCmd(flags))
+ 	cmd.AddCommand(newChatsMarkReadCmd(flags, true))
++	cmd.AddCommand(newSquireReadReceiptCmd(flags))
+ 	cmd.AddCommand(newChatsMarkReadCmd(flags, false))
+ 	cmd.AddCommand(newChatsCleanupCmd(flags))
+ 	return cmd
+diff --git a/cmd/wacli/send_ipc.go b/cmd/wacli/send_ipc.go
+index 2b77fbc..0c991a9 100644
+--- a/cmd/wacli/send_ipc.go
++++ b/cmd/wacli/send_ipc.go
+@@ -305,9 +305,9 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
+ 		writeDelegateResult(conn, requestCtx, req, resp, err)
+ 		return
+ 	}
+-	if req.Kind == presenceSubscribeKind || req.Kind == squireGroupInfoKind {
+-		// Presence observation and group metadata reads do not send to a chat.
+-		// Keep their request budget without taking a paced send slot.
++	if req.Kind == presenceSubscribeKind || req.Kind == squireGroupInfoKind || req.Kind == squireReadReceiptKind {
++		// Metadata, presence observation, and exact read acknowledgements
++		// are independent of the message queue and retain their own budget.
+ 		resp, err := execute(requestCtx, req)
+ 		if err != nil {
+ 			resp = sendDelegateResponse{OK: false, Error: err.Error()}
+@@ -381,6 +381,13 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
+ 	defer cancel()
+ 
+ 	switch req.Kind {
++	case squireReadReceiptKind:
++		jid, err := types.ParseJID(req.To)
++		if err != nil {
++			return sendDelegateResponse{}, err
++		}
++		err = a.SendSquireReadReceipt(ctx, jid, req.ID)
++		return sendDelegateResponse{OK: err == nil}, err
+ 	case squireGroupInfoKind:
+ 		info, err := fetchGroupInfo(ctx, a, req.To)
+ 		return sendDelegateResponse{OK: err == nil, GroupInfo: info}, err
+diff --git a/cmd/wacli/squire_read_receipt.go b/cmd/wacli/squire_read_receipt.go
+new file mode 100644
+index 0000000..26b5633
+--- /dev/null
++++ b/cmd/wacli/squire_read_receipt.go
+@@ -0,0 +1,41 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/spf13/cobra"
++)
++
++const squireReadReceiptKind = "squire_read_receipt"
++
++func newSquireReadReceiptCmd(flags *rootFlags) *cobra.Command {
++	var chat, id string
++	cmd := &cobra.Command{
++		Use:   "squire-read-receipt",
++		Short: "Acknowledge exactly one inbound message through the running sync process",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			if err := flags.requireWritable(); err != nil {
++				return err
++			}
++			if chat == "" || id == "" {
++				return fmt.Errorf("--chat and --id are required")
++			}
++			ctx, cancel := withTimeout(context.Background(), flags)
++			defer cancel()
++			_, err := delegateSend(ctx, flags, sendDelegateRequest{Kind: squireReadReceiptKind, To: chat, ID: id})
++			if err != nil {
++				return err
++			}
++			if flags.asJSON {
++				return out.WriteJSON(os.Stdout, map[string]bool{"acknowledged": true})
++			}
++			return nil
++		},
++	}
++	cmd.Flags().StringVar(&chat, "chat", "", "Exact chat JID")
++	cmd.Flags().StringVar(&id, "id", "", "Exact inbound provider message ID")
++	return cmd
++}
+diff --git a/internal/app/read_receipts.go b/internal/app/read_receipts.go
+index 20bf121..37e78ed 100644
+--- a/internal/app/read_receipts.go
++++ b/internal/app/read_receipts.go
+@@ -122,3 +122,39 @@ func readReceiptBatches(msgs []store.MessageInfo, isGroup bool) ([]readReceiptBa
+ 	}
+ 	return batches, nil
+ }
++
++// SendSquireReadReceipt acknowledges only the accepted inbound message. The
++// chat's unread counters and every other message are outside this operation.
++func (a *App) SendSquireReadReceipt(ctx context.Context, jid types.JID, messageID string) error {
++	if jid.User == "" || (jid.Server != types.GroupServer && jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
++		return fmt.Errorf("an exact DM or group JID is required")
++	}
++	chat := canonicalJIDString(a.canonicalStoreJID(ctx, jid))
++	message, deadline, err := a.db.SquireReadReceiptMessage(chat, messageID, nowUTC())
++	if err != nil {
++		return err
++	}
++	if !deadline.IsZero() {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithDeadline(ctx, deadline)
++		defer cancel()
++	}
++	var addressing types.AddressingMode
++	isGroup := jid.Server == types.GroupServer
++	if isGroup {
++		info, err := a.wa.GetGroupInfo(ctx, jid)
++		if err != nil {
++			return err
++		}
++		if info == nil {
++			return fmt.Errorf("group addressing mode unavailable")
++		}
++		addressing = info.AddressingMode
++	}
++	batches, err := readReceiptBatches([]store.MessageInfo{message}, isGroup)
++	if err != nil {
++		return err
++	}
++	_, err = a.wa.MarkRead(ctx, batches[0].ids, nowUTC(), jid, batches[0].sender, addressing)
++	return err
++}
+diff --git a/internal/store/read_receipts.go b/internal/store/read_receipts.go
+index c966638..69b2219 100644
+--- a/internal/store/read_receipts.go
++++ b/internal/store/read_receipts.go
+@@ -4,6 +4,7 @@ import (
+ 	"database/sql"
+ 	"fmt"
+ 	"strings"
++	"time"
+ )
+ 
+ const receiptEligible = "chat_jid = ? AND from_me = 0 AND revoked = 0 AND deleted_for_me = 0 AND deleted_at IS NULL AND COALESCE(reaction_to_id,'') = '' AND COALESCE(reaction_emoji,'') = '' AND (COALESCE(display_text,'') != '(message)' OR TRIM(COALESCE(text,'')) != '')"
+@@ -121,3 +122,17 @@ func (d *DB) ClearChatUnreadMarker(jid string) error {
+ 	_, err := d.sql.ExecContext(storeCtx(), "UPDATE chats SET unread = 0, unread_count = 0 WHERE jid = ? AND NOT EXISTS (SELECT 1 FROM messages WHERE "+receiptEligible+")", jid, jid)
+ 	return err
+ }
++
++func (d *DB) SquireReadReceiptMessage(jid, id string, now time.Time) (MessageInfo, time.Time, error) {
++	message := MessageInfo{ChatJID: jid}
++	var deadline sql.NullInt64
++	err := d.sql.QueryRow(`SELECT msg_id, COALESCE(sender_jid, ''), e.expires_at
++		FROM messages JOIN squire_message_expiry AS e USING(chat_jid,msg_id)
++		WHERE `+receiptEligible+` AND msg_id = ? AND payload_purged_at IS NULL AND e.known = 1
++		AND (e.expires_at IS NULL OR (typeof(e.expires_at) = 'integer' AND e.expires_at > ? AND e.expires_at <= 253402300799))
++		`, jid, id, now.Unix()).Scan(&message.MsgID, &message.SenderJID, &deadline)
++	if err != nil {
++		return MessageInfo{}, time.Time{}, fmt.Errorf("eligible inbound receipt target unavailable: %w", err)
++	}
++	return message, fromUnix(deadline.Int64), nil
++}

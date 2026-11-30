@@ -145,6 +145,30 @@ async def test_pairing_mode_no_writer_or_lock_and_mutations_disabled(settings):
         assert not cli.calls
 
 
+async def test_read_receipt_requires_broker_auth_and_current_fence(settings):
+    settings.outbound_enabled = True
+    cli = FakeCLI()
+    app = create_app(settings, cli=cli)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://broker") as client:
+        ledger, supervisor = app.state.ledger, app.state.supervisor
+        ledger.put("capture_enabled", True)
+        supervisor.connected = True
+        headers = {"Authorization": "Bearer " + settings.broker_token}
+        request = {"provider_account_id": "pilot", "generation": 1, "chat_jid": "123@g.us", "provider_message_id": "msg-1"}
+        assert (await client.post("/v1/read-receipts", json=request)).status_code == 401
+        stale = dict(request, generation=2)
+        assert (await client.post("/v1/read-receipts", headers=headers, json=stale)).status_code == 409
+        assert (await client.post("/v1/read-receipts", headers=headers, json=dict(request, chat_jid="+15555550123"))).status_code == 422
+        ledger.put("outbound_enabled", False)
+        assert (await client.post("/v1/read-receipts", headers=headers, json=request)).status_code == 503
+        assert cli.calls == []
+        ledger.put("outbound_enabled", True)
+        assert (await client.post("/v1/read-receipts", headers=headers, json=request)).status_code == 204
+        assert cli.calls == [
+            ("chats", "squire-read-receipt", "--chat", "123@g.us", "--id", "msg-1", "--timeout", "3s"),
+        ]
+
+
 class Remote:
     def __init__(self):
         self.checkpoints, self.events = {}, []

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     control_url: str = ""
     control_callback_token: str = ""
     outbound_enabled: bool = False
+    send_read_receipts: bool = False
     auto_migrate: bool = False
     allow_sqlite: bool = False
     runtime_host_suffix: str = ".railway.internal"

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -11,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .cli import CLIError
 from .ledger import Conflict
-from .normalize import group_info, recipient
+from .normalize import JID, group_info, recipient
 from .media import MAX_MEDIA_BYTES, safe_filename, safe_mime
 
 
@@ -62,6 +63,21 @@ class Send(BaseModel):
         if (self.kind == "media") != (self.media is not None) or (self.kind == "text" and not self.text):
             raise ValueError("invalid_send_kind")
         return self
+
+
+class ReadReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider_account_id: str = Field(min_length=1, max_length=100)
+    generation: int = Field(ge=1)
+    chat_jid: str = Field(min_length=1, max_length=100)
+    provider_message_id: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+    @field_validator("chat_jid")
+    @classmethod
+    def explicit_chat(cls, value):
+        if not JID.fullmatch(value):
+            raise ValueError("invalid_chat_jid")
+        return value
 
 
 class Broker:
@@ -152,6 +168,22 @@ class Broker:
         if result["jid"] != group_jid or not result["participants"]:
             raise CLIError("invalid_group_snapshot")
         return result
+
+    async def acknowledge_read(self, request: ReadReceipt):
+        try:
+            async with asyncio.timeout(4), self.supervisor.lock:
+                if request.provider_account_id != self.settings.provider_account_id:
+                    raise Conflict("wrong_provider_account")
+                if request.generation != self.ledger.get("generation"):
+                    raise Conflict("stale_generation")
+                if (not self.ledger.get("outbound_enabled", False) or not self.supervisor.connected
+                    or self.ledger.get("logged_out", False) or not self.ledger.get("capture_enabled", False)
+                    or self.capture.error):
+                    raise CLIError("read_receipts_unavailable", definitely_unsent=True)
+                await self.cli.run("chats", "squire-read-receipt", "--chat", request.chat_jid,
+                                   "--id", request.provider_message_id, "--timeout", "3s")
+        except TimeoutError:
+            raise CLIError("read_receipt_timeout") from None
 
     async def leave(self, group_jid):
         group_jid = recipient(group_jid)

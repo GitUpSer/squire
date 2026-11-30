@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import re
 import time
 import httpx
@@ -246,6 +247,62 @@ def test_dispatch_retries_activation_then_durable_runtime_ack():
     with Session(engine()) as db:
         assert db.get(InboxEvent,claim.id).state == "done"
     assert len(delivered)==1
+
+
+@pytest.mark.parametrize("kind", ["dm", "group"])
+@pytest.mark.parametrize("enabled,accepted,should_ack", [(True, True, True), (False, True, False), (True, False, False)])
+def test_inbound_read_ack_is_opt_in_and_follows_durable_acceptance(kind, enabled, accepted, should_ack):
+    owner = "15550000001@s.whatsapp.net"
+    chat = owner if kind == "dm" else "120333444@g.us"
+    dm = imported()
+    binding = dm if kind == "dm" else imported(phone=chat, kind=kind, owner=owner)
+    runtime(binding, kind=kind)
+    enable()
+    settings().send_read_receipts = enabled
+    ingest([event(chat=chat, chat_type=kind, sender_jid=owner, text="!squire hello")])
+    claim = claim_inbound()
+    reads = []
+    def handler(request):
+        if request.url.path.endswith("/groups/" + chat):
+            return httpx.Response(200, json={"jid": chat, "fetched_at": now(),
+                                            "participants": [{"jid": owner, "admin": True}]})
+        if request.url.path.endswith("/admit"):
+            return httpx.Response(200, json={"allowed": True})
+        if request.url.path == "/v1/read-receipts":
+            with Session(engine()) as db:
+                assert db.get(InboxEvent, claim.id).state == "done"
+            reads.append(json.loads(request.read()))
+            return httpx.Response(503)
+        assert request.url.path == "/events"
+        return httpx.Response(200, json={"accepted": accepted})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        dispatch(claim, client)
+        dispatch(claim, client)
+    assert reads == ([{"provider_account_id": "squire", "generation": 1, "chat_jid": chat,
+                       "provider_message_id": "provider-1"}] if should_ack else [])
+    with Session(engine()) as db:
+        assert db.get(InboxEvent, claim.id).state == ("done" if accepted else "pending")
+
+
+def test_unsolicited_and_ignored_messages_cannot_produce_read_acks():
+    owner = "15550000001@s.whatsapp.net"
+    group = "120333444@g.us"
+    imported()
+    runtime(imported(phone=group, kind="group", owner=owner), kind="group")
+    enable()
+    settings().send_read_receipts = True
+    ingest([event(chat="15550000002@s.whatsapp.net"),
+            event(2, chat=group, chat_type="group", sender_jid=owner)], after="2")
+    claim = claim_inbound()
+    def handler(request):
+        assert request.url.path == "/v1/groups/" + group
+        return httpx.Response(200, json={"jid": group, "fetched_at": now(),
+                                        "participants": [{"jid": owner, "admin": True}]})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        dispatch(claim, client)
+    with Session(engine()) as db:
+        assert db.get(InboxEvent, claim.id).state == "ignored"
+    assert claim_inbound() is None
 
 
 def require_postgres():

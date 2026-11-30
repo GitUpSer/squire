@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .broker import Broker, Send
+from .broker import Broker, ReadReceipt, Send
 from .capture import Capture
 from .cli import CLIError, Wacli
 from .config import Settings
@@ -165,6 +165,10 @@ def create_app(settings=None, *, cli=None, client=None):
     @app.post("/v1/send", dependencies=[Depends(messaging)])
     async def send(request: Send):
         return await broker.send(request)
+
+    @app.post("/v1/read-receipts", status_code=204, dependencies=[Depends(messaging)])
+    async def acknowledge_read(request: ReadReceipt):
+        await broker.acknowledge_read(request)
 
     @app.post("/v1/media/fetch", dependencies=[Depends(messaging)])
     async def fetch_media(request: FetchMedia):

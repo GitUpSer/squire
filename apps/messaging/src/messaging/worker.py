@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import httpx
 from fastapi import HTTPException
 from sqlalchemy import and_, or_, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
 from .config import settings
 from .crypto import digest, identifier, open_sealed, seal
@@ -92,11 +93,11 @@ def _claim_row(db: Session, model, claim: Claim):
     return row
 
 
-def finish_inbound(claim: Claim, state: str, error: str | None = None) -> None:
+def finish_inbound(claim: Claim, state: str, error: str | None = None) -> bool:
     with Session(engine()) as db:
         row = _claim_row(db, InboxEvent, claim)
         if not row or row.state != "claimed":
-            return
+            return False
         row.state, row.error_code = state, error
         row.next_attempt_at = now() + backoff(row.attempts) if state == "pending" else 0
         row.completed_at = now() if state != "pending" else None
@@ -109,6 +110,7 @@ def finish_inbound(claim: Claim, state: str, error: str | None = None) -> None:
                 db.add(binding)
         db.add(row)
         db.commit()
+        return True
 
 
 def _transport_headers() -> dict:
@@ -126,6 +128,31 @@ def group_snapshot(client: httpx.Client, event: Event) -> GroupSnapshot:
                           headers=_transport_headers(), timeout=45)
     response.raise_for_status()
     return GroupSnapshot.model_validate(response.json())
+
+
+def acknowledge_read(claim: Claim, client: httpx.Client, event: Event) -> None:
+    if (not settings().send_read_receipts or not settings().outbound_enabled
+        or event.from_me or event.origin not in {"live", "replay"}):
+        return
+    try:
+        with Session(engine()) as db:
+            row = db.get(InboxEvent, claim.id)
+            binding = db.get(Binding, row.binding_id) if row else None
+            tenant = db.get(TenantState, binding.tenant_id) if binding else None
+            account = db.get(ProviderAccount, settings().provider_account_id)
+            if (not account or account.paused or not row or row.state != "done" or row.fence != claim.fence
+                or not binding or not binding.active or event.timestamp < binding.activated_at
+                or not tenant or not eligible(tenant) or (row.expires_at is not None and row.expires_at <= now())):
+                return
+            generation = account.generation
+        response = client.post(settings().transport_url.rstrip("/") + "/v1/read-receipts",
+            headers=_transport_headers(), json={"provider_account_id": settings().provider_account_id,
+                "generation": generation, "chat_jid": event.chat_jid,
+                "provider_message_id": event.provider_message_id}, timeout=5)
+        response.raise_for_status()
+    except (httpx.HTTPError, SQLAlchemyError):
+        # Read acknowledgements are best effort after durable delivery.
+        log.warning("read acknowledgement failed for event %s", claim.id)
 
 
 def dispatch(claim: Claim, client: httpx.Client) -> None:
@@ -213,7 +240,8 @@ def dispatch(claim: Claim, client: httpx.Client) -> None:
         if response.json().get("accepted") is not True:
             finish_inbound(claim, "pending", "runtime_no_durable_ack")
             return
-        finish_inbound(claim, "done")
+        if finish_inbound(claim, "done"):
+            acknowledge_read(claim, client, event)
     except (httpx.HTTPError, ValueError, HTTPException):
         finish_inbound(claim, "pending", "dispatch_dependency_unavailable")
     except Exception:

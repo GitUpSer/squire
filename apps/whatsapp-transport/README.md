@@ -2,9 +2,10 @@
 
 Private single-account broker pinned to wacli `v0.26.0` commit
 `535a8b969cc83c3aad57f66be77e8fd4a7fcaaa3`, plus
-`patches/0001-durable-message-origin.patch` and
-`patches/0002-delegate-live-group-info.patch`. Production identifies itself as
-`0.26.0-squire.3`. Original release archive and patch checksums are
+`patches/0001-durable-message-origin.patch`,
+`patches/0002-delegate-live-group-info.patch` and
+`patches/0003-delegate-exact-read-receipts.patch`. Production identifies itself as
+`0.26.0-squire.4`. Original release archive and patch checksums are
 recorded in `wacli-release.json`. `scripts/install_wacli.py` installs the
 original verified binary for offline contract testing, not production.
 
@@ -102,6 +103,10 @@ Receipts are absent upstream's changes journal. The service reads
 receipt journal, and commits it using `{store_id}:receipts`. Receipt identity
 is per message and recipient. Unknown LIDs remain unbound until verified;
 aliases are never inferred from names or text.
+
+`MESSAGING_SEND_READ_RECEIPTS=true` enables inbound read acknowledgements after
+the runtime durably accepts a message. Each acknowledgement targets exactly one
+message and follows the WhatsApp account's read-receipt privacy settings.
 
 Live group-info uses the running sync process through IPC. It fetches fresh
 membership for authorization and preserves the connection for the following
