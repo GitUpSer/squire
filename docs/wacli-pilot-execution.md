@@ -742,3 +742,98 @@ in Linux's ephemeral client range. Test servers now use 18740–18744. Local
 browser acceptance and all subsequent CI workflows passed, including the two
 synthetic customer signups and group/private approval flows. No real tester was
 contacted by these fixtures.
+
+### Founder migration window, November 22
+
+The original source gateway, watchdog, memory API, browser service and crontab
+are fenced. Its independent PostgreSQL process remains available for verification.
+The final encrypted snapshot was authenticated locally and after a cloud
+roundtrip. The private runtime received 39 positively identified DM histories,
+one active route, seven paused jobs, and the reviewed owner files and checkout.
+All 15 memory-table fingerprints match with the source database timezone,
+America/Los_Angeles. Source and target collation differ; identical
+locale-sensitive sorting is not established.
+
+The founder DM binding and 27 source-handled receipt tombstones are imported.
+Three pre-binding ignored observations were reconciled under exact row and
+source-evidence guards; their IDs and timestamps were retained. Capture and
+both outbound switches remain held. The selected group is not imported yet,
+and the reserved second tester remains untouched.
+
+First boot exposed two compatibility issues. Upstream startup appended a local
+API key to the restored `.env`; an exact-byte comparison proved that this was
+the only changed file, and only its reviewed checksum was updated. The existing
+credential sealer, private scope, paused jobs, timezone and Codex gateway
+readiness then passed. The older memory library ignored `CODEX_HOME`, reading
+the preserved CLI store instead of Squire's existing access-only credential
+export. Release rc17 patches both older readers and derives a missing account
+ID from the same selected token. Focused tests and independent review passed;
+the image build and live memory verification remain pending at this checkpoint.
+Original restore evidence remains tied to rc16; adoption of rc17 requires an
+explicit image and writer-scope amendment, followed by fresh acceptance proofs.
+
+Live private/group/voice acceptance, schedule resumption, founder soak and the
+fresh website signup-to-first-message test are still outstanding. Deployment
+success alone does not complete these checks.
+
+### Resumed November 29
+
+Fresh checks after the interrupted session confirmed the original source fence,
+one connected collector, unchanged ingestion checkpoints, capture and outbound
+disabled, and an empty messaging outbox. The held journal contains one owner
+status-check message from November 23; it has not been marked handled or dropped.
+Both rc17 canaries passed their runtime and installed credential-reader checks.
+
+The elapsed week exposed a separate refresh bug: the secret watcher resealed
+`auth.json`, but only `.env` changes triggered memory credential regeneration.
+The owner gateway had a fresh token while the memory export was expired. Rc18
+includes both files in the existing rewire trigger. Seven focused tests and the
+existing Hindsight environment and boot suites passed; the new polling-loop
+regression fails against the old script. Its image build and actual owner memory
+checks are pending at this checkpoint.
+
+The owner's OAuth state has changed since the original fence. A rollback must
+first fence the target and reconcile its latest owner credentials into the
+source, preserving the original source credentials separately; blindly restarting
+the older source copy may use an already rotated refresh token. No source
+credential changes have been made. The reserved tester's invitation must also
+be checked or reissued after the founder soak, since the original expiry may
+precede that test.
+
+The imported founder's backend `connected_provider` label remains empty because
+the current owner-provider proof compares only the older singleton credential,
+while Hermes uses a newer credential-pool token. This does not affect the
+explicit `imported_active` policy or pilot UI: private-provider treatment and
+admission use the verified runtime model readiness, and no trial key is minted.
+The singleton-only comparison is a separate follow-up for ordinary BYO handoffs
+that encounter this token state; no provider callback was fabricated to mask it.
+
+Rc18 subsequently passed CI, both installed canary checks, and the actual
+founder's runtime and memory checks. The source and local journals now agree
+on the reviewed rc18 image amendment and `target_imported` stage. All 15 memory
+tables matched the final source before capture resumed; known-fact recall
+returned 48 results without a probe model call. The founder memory bridge uses
+the owner's available `gpt-6-astra` model. Control API and worker also deployed
+the matching configurable Codex default, with admission still closed.
+
+Existing capture resumed without relinking or resetting its checkpoint. The
+held November 23 owner status message processed normally and its reply is
+queued with zero send attempts. Both outbound layers remain disabled and the
+provider remains paused. Skim Butler's binding was imported with its original
+replay boundary and `all` mode. Its first claim expired without an incoming
+claim message. Explicit renewal now rotates only an expired, unused claim's
+nonce and expiry, preserving its identity and the imported binding. Ordinary
+retries remain idempotent; genuine owner/admin and capacity checks still govern
+activation. The messaging suite passed 79 tests; three PostgreSQL-only tests
+were skipped locally. No live group, private-message, or voice acceptance is established
+by these deployment checks. All seven founder jobs and the memory worker remain
+paused pending the remaining cutover checks.
+
+Before resuming memory processing, a read-only reconciliation confirmed all
+7,223 original async-operation rows remain unchanged (6,993 completed, 230
+historical failures). Two new pending rows form the retain child/batch parent
+for the newly processed owner message. Normal worker processing can drain new
+work without retrying historical failures. Cron restoration must use explicitly
+future `next_run_at` values for the four formerly enabled jobs: the upstream
+resume command preserves overdue times and could trigger catch-up. The other
+three jobs, original model overrides and historical delivery ledgers stay intact.
