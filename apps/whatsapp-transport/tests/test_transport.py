@@ -213,27 +213,32 @@ async def test_capture_lost_ack_recovers_marker_without_replaying(settings):
     assert len(remote.events) == 1
 
 
-async def test_group_metadata_waits_for_send_and_stops_sync(settings):
+async def test_group_metadata_waits_for_send_without_stopping_sync(settings):
     instance = broker(settings)
-    stopped = []
-    async def stop():
-        stopped.append(True)
-        instance.supervisor.connected = False
-    instance.supervisor.stop_process = stop
-    class GroupCLI:
-        async def run(self, *args, **kwargs):
-            assert stopped and instance.supervisor.paused
-            assert args == ("groups", "info", "--jid", "123@g.us")
-            return {"JID": "123@g.us", "Participants": [{"JID": "123@s.whatsapp.net", "IsAdmin": True}]}
-    instance.cli = GroupCLI()
-    await instance.supervisor.lock.acquire()
-    task = asyncio.create_task(instance.group("123@g.us"))
-    await asyncio.sleep(0)
-    assert not stopped
-    instance.supervisor.lock.release()
+    jid = "123@g.us"
+    calls = []
+
+    async def run(*args):
+        calls.append(args)
+        if args[:2] == ("groups", "info"):
+            return {"JID": jid, "Participants": [{"JID": "123@s.whatsapp.net", "IsAdmin": True}]}
+        return {"sent": True, "id": "provider-1"}
+
+    instance.cli.run = run
+    async with instance.supervisor.lock:
+        task = asyncio.create_task(instance.group(jid))
+        await asyncio.sleep(0)
+        assert not calls
     snapshot = await task
     assert snapshot["participants"][0]["admin"]
-    assert not instance.supervisor.paused
+
+    request = send().model_copy(update={"recipient": jid})
+    assert (await instance.send(request))["status"] == "accepted"
+    assert (await instance.send(request))["status"] == "accepted"
+    assert calls == [
+        ("groups", "info", "--jid", jid, "--squire-delegate"),
+        ("send", "text", "--to", jid, "--message", "hello", "--no-preview"),
+    ]
 
 
 @pytest.mark.skipif(not os.environ.get("WACLI_TEST_BINARY"), reason="set WACLI_TEST_BINARY to pinned executable")

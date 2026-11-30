@@ -121,7 +121,7 @@ def _control_headers() -> dict:
 
 def group_snapshot(client: httpx.Client, event: Event) -> GroupSnapshot:
     # Privileged operations use a fresh provider lookup, never caller text or
-    # an address-book name. The transport serializes its own sync pause.
+    # an address-book name. The transport queries the active WhatsApp connection.
     response = client.get(settings().transport_url.rstrip("/") + "/v1/groups/" + event.chat_jid,
                           headers=_transport_headers(), timeout=45)
     response.raise_for_status()

@@ -83,7 +83,7 @@ class Supervisor:
 
     @contextlib.asynccontextmanager
     async def exclusive(self):
-        """Live metadata commands are not delegated upstream: drain/stop first."""
+        """Drain and stop sync for operations requiring exclusive store access."""
         async with self.lock:
             self.paused = True
             await self.stop_process()

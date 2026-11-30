@@ -2,8 +2,9 @@
 
 Private single-account broker pinned to wacli `v0.26.0` commit
 `535a8b969cc83c3aad57f66be77e8fd4a7fcaaa3`, plus
-`patches/0001-durable-message-origin.patch`. Production identifies itself as
-`0.26.0-squire.2`. Original release archive checksums and patch SHA-256 are
+`patches/0001-durable-message-origin.patch` and
+`patches/0002-delegate-live-group-info.patch`. Production identifies itself as
+`0.26.0-squire.3`. Original release archive and patch checksums are
 recorded in `wacli-release.json`. `scripts/install_wacli.py` installs the
 original verified binary for offline contract testing, not production.
 
@@ -102,10 +103,10 @@ receipt journal, and commits it using `{store_id}:receipts`. Receipt identity
 is per message and recipient. Unknown LIDs remain unbound until verified;
 aliases are never inferred from names or text.
 
-Live group-info and operator `POST /v1/groups/{jid}/leave` are not delegated
-upstream. They pause sends under the command mutex, fully stop sync, run a
-bounded command, then resume sync and replay. No simultaneous second socket
-is opened. Fresh metadata is necessary for group authorization. Native
+Live group-info uses the running sync process through IPC. It fetches fresh
+membership for authorization and preserves the connection for the following
+send. Operator `POST /v1/groups/{jid}/leave` pauses sends under the command
+mutex, stops sync, then resumes sync and replay after the command. Native
 inbound mentions are unavailable; use `!squire` or quoted replies.
 
 ## Attachments
@@ -179,4 +180,4 @@ The real CLI fixture uses an unpaired temporary store to test capture,
 receipt deduplication and purge cursor continuity. Go tests prove provenance
 rollback and history isolation. No test pairs or sends. Required live gates
 remain pairing, first-contact send and receipt, group roundtrip, reconnect
-after group metadata lock handoff, founder migration, and second signup.
+after an exclusive group leave, founder migration, and second signup.

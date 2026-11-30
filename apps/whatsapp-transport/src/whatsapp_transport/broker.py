@@ -144,10 +144,10 @@ class Broker:
         group_jid = recipient(group_jid)
         if not group_jid.endswith("@g.us"):
             raise ValueError("group_jid_required")
-        if self.ledger.get("logged_out", False):
-            raise CLIError("logged_out", definitely_unsent=True)
-        async with self.supervisor.exclusive():
-            raw = await self.cli.run("groups", "info", "--jid", group_jid)
+        async with self.supervisor.lock:
+            if self.ledger.get("logged_out", False):
+                raise CLIError("logged_out", definitely_unsent=True)
+            raw = await self.cli.run("groups", "info", "--jid", group_jid, "--squire-delegate")
         result = group_info(raw, time.time())
         if result["jid"] != group_jid or not result["participants"]:
             raise CLIError("invalid_group_snapshot")

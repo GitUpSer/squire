@@ -1,0 +1,164 @@
+diff --git a/cmd/wacli/groups_info_rename.go b/cmd/wacli/groups_info_rename.go
+index 2ee589c..b0972db 100644
+--- a/cmd/wacli/groups_info_rename.go
++++ b/cmd/wacli/groups_info_rename.go
+@@ -7,13 +7,17 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/openclaw/wacli/internal/app"
+ 	"github.com/openclaw/wacli/internal/out"
+ 	"github.com/spf13/cobra"
+ 	"go.mau.fi/whatsmeow/types"
+ )
+ 
++const squireGroupInfoKind = "squire_group_info"
++
+ func newGroupsInfoCmd(flags *rootFlags) *cobra.Command {
+ 	var jidStr string
++	var delegated bool
+ 	cmd := &cobra.Command{
+ 		Use:   "info",
+ 		Short: "Fetch group info (live) and update local DB",
+@@ -27,6 +31,14 @@ func newGroupsInfoCmd(flags *rootFlags) *cobra.Command {
+ 			ctx, cancel := withTimeout(context.Background(), flags)
+ 			defer cancel()
+ 
++			if delegated {
++				resp, err := delegateSend(ctx, flags, sendDelegateRequest{Kind: squireGroupInfoKind, To: jidStr})
++				if err != nil {
++					return err
++				}
++				return writeGroupInfo(flags, resp.GroupInfo)
++			}
++
+ 			a, lk, err := newApp(ctx, flags, true, false)
+ 			if err != nil {
+ 				return err
+@@ -40,45 +52,60 @@ func newGroupsInfoCmd(flags *rootFlags) *cobra.Command {
+ 				return err
+ 			}
+ 
+-			gjid, err := types.ParseJID(jidStr)
+-			if err != nil {
+-				return err
+-			}
+-			info, err := a.WA().GetGroupInfo(ctx, gjid)
++			info, err := fetchGroupInfo(ctx, a, jidStr)
+ 			if err != nil {
+ 				return err
+ 			}
+-			if info == nil {
+-				return fmt.Errorf("group info not found for %s", gjid.String())
+-			}
+-			if info != nil {
+-				_ = persistGroupInfo(ctx, a.DB(), a.WA(), info)
+-			}
+-
+-			if flags.asJSON {
+-				return out.WriteJSON(os.Stdout, info)
+-			}
+-
+-			fmt.Fprintf(os.Stdout, "JID: %s\nName: %s\nOwner: %s\nType: %s\n",
+-				info.JID.String(),
+-				sanitize(info.GroupName.Name),
+-				info.OwnerJID.String(),
+-				groupKindLabel(info.IsParent, info.LinkedParentJID.String()),
+-			)
+-			if !info.LinkedParentJID.IsEmpty() {
+-				fmt.Fprintf(os.Stdout, "Parent: %s\n", info.LinkedParentJID.String())
+-			}
+-			fmt.Fprintf(os.Stdout, "Created: %s\nParticipants: %d\n",
+-				info.GroupCreated.Local().Format(time.RFC3339),
+-				len(info.Participants),
+-			)
+-			return nil
++			return writeGroupInfo(flags, info)
+ 		},
+ 	}
+ 	cmd.Flags().StringVar(&jidStr, "jid", "", "group JID (…@g.us)")
++	cmd.Flags().BoolVar(&delegated, "squire-delegate", false, "Fetch live through the running sync process")
+ 	return cmd
+ }
+ 
++func fetchGroupInfo(ctx context.Context, a *app.App, jid string) (*types.GroupInfo, error) {
++	gjid, err := types.ParseJID(jid)
++	if err != nil {
++		return nil, err
++	}
++	if gjid.Server != types.GroupServer || gjid.User == "" {
++		return nil, fmt.Errorf("group JID is required")
++	}
++	info, err := a.WA().GetGroupInfo(ctx, gjid)
++	if err != nil {
++		return nil, err
++	}
++	if info == nil {
++		return nil, fmt.Errorf("group info not found for %s", gjid.String())
++	}
++	_ = persistGroupInfo(ctx, a.DB(), a.WA(), info)
++	return info, nil
++}
++
++func writeGroupInfo(flags *rootFlags, info *types.GroupInfo) error {
++	if info == nil {
++		return fmt.Errorf("group info missing")
++	}
++	if flags.asJSON {
++		return out.WriteJSON(os.Stdout, info)
++	}
++	fmt.Fprintf(os.Stdout, "JID: %s\nName: %s\nOwner: %s\nType: %s\n",
++		info.JID.String(),
++		sanitize(info.GroupName.Name),
++		info.OwnerJID.String(),
++		groupKindLabel(info.IsParent, info.LinkedParentJID.String()),
++	)
++	if !info.LinkedParentJID.IsEmpty() {
++		fmt.Fprintf(os.Stdout, "Parent: %s\n", info.LinkedParentJID.String())
++	}
++	fmt.Fprintf(os.Stdout, "Created: %s\nParticipants: %d\n",
++		info.GroupCreated.Local().Format(time.RFC3339),
++		len(info.Participants),
++	)
++	return nil
++}
++
+ func newGroupsRenameCmd(flags *rootFlags) *cobra.Command {
+ 	var jidStr string
+ 	var name string
+diff --git a/cmd/wacli/send_ipc.go b/cmd/wacli/send_ipc.go
+index d333564..2b77fbc 100644
+--- a/cmd/wacli/send_ipc.go
++++ b/cmd/wacli/send_ipc.go
+@@ -106,6 +106,7 @@ type sendDelegateResponse struct {
+ 	Contact        *contactSaveResult   `json:"contact,omitempty"`
+ 	Presence       *app.PresenceState   `json:"presence,omitempty"`
+ 	Media          *mediaDownloadResult `json:"media,omitempty"`
++	GroupInfo      *types.GroupInfo     `json:"group_info,omitempty"`
+ }
+ 
+ type sendDelegateExecutor func(context.Context, sendDelegateRequest) (sendDelegateResponse, error)
+@@ -304,10 +305,9 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
+ 		writeDelegateResult(conn, requestCtx, req, resp, err)
+ 		return
+ 	}
+-	if req.Kind == presenceSubscribeKind {
+-		// Watching presence puts nothing in a chat, and it may wait for an
+-		// answer: it neither queues behind sends nor takes a paced send slot,
+-		// but it keeps the same budget.
++	if req.Kind == presenceSubscribeKind || req.Kind == squireGroupInfoKind {
++		// Presence observation and group metadata reads do not send to a chat.
++		// Keep their request budget without taking a paced send slot.
+ 		resp, err := execute(requestCtx, req)
+ 		if err != nil {
+ 			resp = sendDelegateResponse{OK: false, Error: err.Error()}
+@@ -381,6 +381,9 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
+ 	defer cancel()
+ 
+ 	switch req.Kind {
++	case squireGroupInfoKind:
++		info, err := fetchGroupInfo(ctx, a, req.To)
++		return sendDelegateResponse{OK: err == nil, GroupInfo: info}, err
+ 	case mediaDownloadKind:
+ 		if req.To == "" || req.ID == "" {
+ 			return sendDelegateResponse{}, fmt.Errorf("exact media chat and message ID are required")
