@@ -837,3 +837,23 @@ work without retrying historical failures. Cron restoration must use explicitly
 future `next_run_at` values for the four formerly enabled jobs: the upstream
 resume command preserves overdue times and could trigger catch-up. The other
 three jobs, original model overrides and historical delivery ledgers stay intact.
+
+### Founder WhatsApp delivery, November 29
+
+The approved Skim Butler claim provisioned a separate group runtime. Its first
+ordinary message activated service-funded inference. The private runtime used
+the founder's Codex access. The replacement sender is live and the original
+source is fenced. A group membership lookup initially stopped the collector just
+before dispatch. Wacli 0.26.0-squire.3 now fetches fresh membership over the
+running collector's connection. Both previously queued group messages went out
+on their first scheduled retry after that deployment. Each received delivery
+receipts from two participants.
+
+The founder confirmed all three live checks on the phone. Editing the group
+prompt produced two committed observations of the same incoming message ID,
+one runtime execution, and one accepted reply. The private text reply had a
+read receipt. The voice note produced a transcript preview and the requested
+answer, each with a read receipt. The nearest saved source check preceding the
+group prompt fell 39 seconds outside the journal's five-minute window. The
+functional checks passed; formal activation needs a freshly bracketed group
+turn. The customer website first-contact test follows the founder soak.
