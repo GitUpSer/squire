@@ -857,3 +857,16 @@ answer, each with a read receipt. The nearest saved source check preceding the
 group prompt fell 39 seconds outside the journal's five-minute window. The
 functional checks passed; formal activation needs a freshly bracketed group
 turn. The customer website first-contact test follows the founder soak.
+
+The follow-up WILLOW57 group turn satisfied the live cutover checks. The founder
+saw one reply before editing and zero additional replies. The source remained
+fenced across the test, and both migration journals recorded active founder
+service at 2026-11-30 06:02:10 UTC. The earliest 24-hour soak completion is
+2026-12-01 06:02:10 UTC. It also requires a successful scheduled job and a review
+of message delivery and isolation. Admission remains closed.
+
+The memory worker drained eight new operations without retries and preserved the
+7,223 historical rows. Sentry triage, the hotel price watch and weekly subscription
+review resumed at future run times after their integrations passed. Daily
+reflection remains paused because its configured Anthropic model has no usable
+owner credential.
