@@ -65,8 +65,8 @@ HINDSIGHT_PROGRAM="${SQUIRE_HINDSIGHT_PROGRAM:-hindsight}"
 oneshot=false
 [ "${1:-}" = "--once" ] && oneshot=true
 
-# Set by sync_once when .env in particular was re-sealed.
-changed_env=false
+# Both provider keys and OAuth refreshes change Hindsight's derived credentials.
+changed_llm_credentials=false
 
 log() { printf '[squire-secrets-sync] %s\n' "$*"; }
 
@@ -75,7 +75,7 @@ chmod 0700 "$SECRETS_ENC_DIR" "$DIGEST_DIR" 2>/dev/null || true
 
 sync_once() {
     local name plain enc digest_file current previous
-    changed_env=false
+    changed_llm_credentials=false
     for name in $SECRETS; do
         plain="$TMPFS_DIR/$name"
         enc="$SECRETS_ENC_DIR/$name.enc"
@@ -101,7 +101,7 @@ sync_once() {
             printf '%s' "$current" > "$digest_file"
             chmod 0600 "$digest_file" 2>/dev/null || true
             log "re-sealed $name"
-            [ "$name" = ".env" ] && changed_env=true
+            case "$name" in .env|auth.json) changed_llm_credentials=true ;; esac
         else
             # Leave the digest untouched so the next pass retries.
             log "ERROR: failed to seal $name — will retry in ${INTERVAL}s"
@@ -167,7 +167,7 @@ trap 'log "SIGTERM — final sync"; sync_once; exit 0' TERM INT
 log "watching ${SECRETS} every ${INTERVAL}s"
 while true; do
     sync_once
-    [ "$changed_env" = true ] && rewire_hindsight_if_needed
+    [ "$changed_llm_credentials" = true ] && rewire_hindsight_if_needed
     # `sleep & wait` rather than a bare `sleep`. bash does not run a trap while
     # a foreground builtin/child is executing — it waits for it to finish — so a
     # bare `sleep 15` would delay the SIGTERM handler by up to a full interval.
