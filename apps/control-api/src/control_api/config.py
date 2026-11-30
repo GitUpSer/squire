@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     pilot_daily_turn_limit: int = 75
     pilot_group_limit: int = 1
     pilot_model_proxy_url: str = ""
+    # One catalog-supported bare slug for ChatGPT connect and memory extraction.
+    pilot_codex_model: str = Field(default="gpt-6-astra", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     pilot_whatsapp_number: str = ""
     pilot_founder_backup_bucket: str = ""
     pilot_founder_image: str = ""

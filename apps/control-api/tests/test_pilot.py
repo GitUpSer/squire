@@ -173,6 +173,33 @@ def test_group_runtime_does_not_receive_master_credentials(pilot):
         assert variables["SQUIRE_CONTROL_TOKEN"]!=runtime_token("tenant-a","control")
 
 
+@pytest.mark.parametrize("configured,expected", [(None,"gpt-6-astra"),("gpt-6-sol","gpt-6-sol")])
+def test_runtime_codex_model_reaches_connect_and_memory(pilot,monkeypatch,configured,expected):
+    from control_api.pilot_lifecycle import set_runtime_variables
+    if configured is None:
+        monkeypatch.delenv("PILOT_CODEX_MODEL",raising=False)
+    else:
+        monkeypatch.setenv("PILOT_CODEX_MODEL",configured)
+    get_settings.cache_clear()
+    with Session(get_engine()) as session:
+        runtime_state(session)
+        tenant=session.get(Tenant,"tenant-a");tenant.railway_service_id="service";tenant.dek_set=True
+        clients=Mock();clients.railway.get_variable_names.return_value=["SQUIRE_DEK"];clients.railway.ensure_runtime_bucket.return_value="backup-runtime"
+        set_runtime_variables(session,tenant,clients)
+        variables=clients.railway.set_variables.call_args.args[1]
+        assert variables["HINDSIGHT_LLM_MODEL_CODEX"]==expected
+        assert variables["SQUIRE_CONNECT_MODEL_CHATGPT"]==expected
+
+
+@pytest.mark.parametrize("model", [""," gpt-6-astra","gpt-6-astra\n","openai-codex:gpt-6-astra"])
+def test_pilot_codex_model_requires_bare_slug(monkeypatch,model):
+    from pydantic import ValidationError
+    monkeypatch.setenv("PILOT_CODEX_MODEL",model)
+    get_settings.cache_clear()
+    with pytest.raises(ValidationError,match="pilot_codex_model"):
+        get_settings()
+
+
 
 def test_superseded_heartbeat_cannot_restore_readiness(pilot):
     with Session(get_engine()) as session:
