@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import sqlite3
+import time
 from dataclasses import replace
 from io import BytesIO
 import pytest
@@ -9,6 +11,15 @@ from squire_overlay.store import Store,ScopeError,QueueFull
 
 def event(scope,identifier="one"):
     return {"event_id":identifier,"conversation_id":scope.conversation_id,"tenant_id":scope.tenant_id,"runtime_id":scope.runtime_id,"chat_type":scope.kind,"sender_id":"sender-hash","provider_message_id":"provider-"+identifier,"timestamp":12345.0,"payload":{"text":"Hello","expires_at":None}}
+
+
+def test_idle_poll_does_not_compete_for_write_lock(scope, monkeypatch):
+    store = Store(scope.database)
+    connect = sqlite3.connect
+    with store.db() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(sqlite3, "connect", lambda path, timeout: connect(path, timeout=0))
+        assert store.claim() is None
 
 
 def test_commit_dedup_scope_and_conflict(scope):
@@ -24,7 +35,7 @@ def test_commit_dedup_scope_and_conflict(scope):
 
 def test_restart_never_reexecutes_uncertain_tool(scope,caplog):
     store=Store(scope.database);store.accept([event(scope),event(scope,"two")],scope)
-    store.claim();assert store.tool_start("terminal",{"command":"external action"},"call1")
+    store.claim();assert store.tool_start("terminal",{"command":"external action"},"call1",event_id="one")
     restarted=Store(scope.database)
     with caplog.at_level("INFO",logger="squire_overlay.store"):
         assert restarted.recover()==["one"]
@@ -363,7 +374,7 @@ def test_cancelled_turn_only_pauses_if_tool_outcome_needs_review(scope,used_tool
     store=Store(scope.database)
     store.accept([event(scope),event(scope,"two")],scope)
     store.claim()
-    if used_tool:assert store.tool_start("example",{},"call")
+    if used_tool:assert store.tool_start("example",{},"call",event_id="one")
     store.finish("one",False,cancelled=True)
     next_turn=store.claim()
     if used_tool:
@@ -422,6 +433,8 @@ async def test_live_stall_notifies_queued_customer_without_releasing_turn(hermes
 @pytest.mark.asyncio
 async def test_next_turn_waits_for_successful_session_cleanup(hermes,scope,monkeypatch):
     from gateway.config import PlatformConfig
+    from hermes_cli.lifecycle import invoke_hook
+    from hermes_cli.plugins import get_pre_tool_call_directive
     from squire_overlay.adapter import SquireAdapter
     adapter=SquireAdapter(PlatformConfig())
     cleaning=asyncio.Event()
@@ -430,7 +443,12 @@ async def test_next_turn_waits_for_successful_session_cleanup(hermes,scope,monke
 
     async def handler(message):
         seen.append(message.message_id)
-        return "A reply"
+        if message.message_id=="two":
+            for call_id in ("first","second"):
+                directive,_=await asyncio.to_thread(get_pre_tool_call_directive,"memory",{},tool_call_id=call_id)
+                assert directive is None
+                await asyncio.to_thread(invoke_hook,"post_tool_call",tool_name="memory",args={},tool_call_id=call_id)
+        return "Reply for "+message.message_id
 
     async def cleanup(*args):
         cleaning.set()
@@ -440,17 +458,34 @@ async def test_next_turn_waits_for_successful_session_cleanup(hermes,scope,monke
     monkeypatch.setattr(adapter,"_fire_post_delivery_callback",cleanup)
     monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
     monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
-    adapter.store.accept([event(scope),event(scope,"two")],scope)
+    first=event(scope)
+    deadline=int(time.time())+60
+    first["payload"]["expires_at"]=deadline
+    adapter.store.accept([first],scope)
     await adapter.connect()
     try:
         await asyncio.wait_for(cleaning.wait(),5)
+        adapter.store.accept([event(scope,"two")],scope)
         await asyncio.sleep(.3)
         with adapter.store.db() as db:
             assert [row[0] for row in db.execute("SELECT state FROM inbox ORDER BY sequence")]==["done","pending"]
         assert seen==["one"]
         release.set()
         async with asyncio.timeout(5):
-            while seen!=["one","two"]:await asyncio.sleep(.025)
+            while True:
+                with adapter.store.db() as db:
+                    states=[row[0] for row in db.execute("SELECT state FROM inbox ORDER BY sequence")]
+                if states==["done","done"]:break
+                await asyncio.sleep(.025)
+        assert seen==["one","two"]
+        with adapter.store.db() as db:
+            replies=[json.loads(row[0]) for row in db.execute("SELECT payload FROM outbox ORDER BY created")]
+            tools=[tuple(row) for row in db.execute("SELECT event_id,state FROM tools ORDER BY started")]
+        assert [(row["response_key"],row["cause_event_id"],row["_expires_at"]) for row in replies]==[
+            ("event:one:0","one",deadline),("event:two:0","two",None),
+        ]
+        assert tools==[("two","done"),("two","done")]
+        assert Store(scope.database).recover()==[] and Store(scope.database).claim() is None
     finally:
         release.set()
         await adapter.disconnect()

@@ -68,6 +68,7 @@ def resolved_owner_provider(config):
 
 
 class SquireAdapter(BasePlatformAdapter):
+    uncertain_turn_notice="I couldn’t confirm that this request finished. I’ve paused queued work. Please ask the pilot operator to review the interrupted turn."
     supports_async_delivery=True
     supports_inchannel_continuable=True
     splits_long_messages=False
@@ -115,6 +116,42 @@ class SquireAdapter(BasePlatformAdapter):
         if envelope["event_id"].startswith("approval:"):event.metadata["squire_approval_id"]=envelope["event_id"][9:]
         return event
 
+    def owns_durable_event(self,event):
+        return event is not None and event.metadata.get("squire_event_id")==event.message_id and bool(event.message_id)
+
+    async def allow_durable_dispatch(self,event,*,background=False):
+        if not self.owns_durable_event(event):
+            return "squire_event_id" not in event.metadata
+        if not await self._persist(self.store.execution_allowed,event.message_id,require_head=background):
+            if background:
+                await self._persist(self.store.defer,event.message_id)
+            return False
+        if expired(event.metadata.get("squire_expires_at",0)):
+            await self._finish_turn(event,False,cancelled=True,reason="gateway_delivery_expired")
+            return False
+        return True
+
+    async def _process_message_background(self,event,session_key):
+        # A native drain task inherits the preceding task's context when it
+        # spawns. The event this task actually owns must drive tools and sends.
+        owned=self.owns_durable_event(event)
+        token=_current_event.set(event if owned else None)
+        try:
+            await super()._process_message_background(event,session_key)
+            if owned and "squire_recorded_outcome" not in event.metadata:
+                # A drained event may have no inbox waiter of its own.
+                await self._finish_turn(event,False,reason="gateway_completion_missing")
+        finally:
+            _current_event.reset(token)
+
+    async def _dispatch_inline_reply(self,event,*,log_cmd=None):
+        token=_current_event.set(event if self.owns_durable_event(event) else None)
+        try:
+            if await self.allow_durable_dispatch(event):
+                await super()._dispatch_inline_reply(event,log_cmd=log_cmd)
+        finally:
+            _current_event.reset(token)
+
     async def _inbox_loop(self):
         while self._running:
             await self._persist(self.store.mark_runtime,self.scope.generation,True,self._model_ready,self._owner_provider)
@@ -142,6 +179,7 @@ class SquireAdapter(BasePlatformAdapter):
                     await self._persist(self.store.defer,envelope["event_id"]);await asyncio.sleep(3);continue
             payload=envelope["payload"]
             token=_current_event.set(event);self._completion=(event.message_id,asyncio.Event())
+            dispatch_started=False
             try:
                 if payload.get("media"):
                     from .media import attach
@@ -165,14 +203,15 @@ class SquireAdapter(BasePlatformAdapter):
                     await self._persist(self.store.cancel,envelope["event_id"]);continue
                 if any(not self._session_task_is_stale(key) for key in self._active_sessions):
                     await self._persist(self.store.defer,envelope["event_id"]);continue
+                dispatch_started=True
                 await self.handle_message(event)
                 if not event._gateway_accepted:
-                    await self._persist(self.store.finish,envelope["event_id"],False,cancelled=True)
+                    await self._finish_turn(event,False,terminal_failure=True,reason="gateway_dispatch_failed")
                 else:
                     await self._await_completion(event)
             except asyncio.CancelledError:raise
             except Exception:
-                await self._persist(self.store.finish,envelope["event_id"],False)
+                await self._finish_turn(event,False,terminal_failure=not dispatch_started,reason="gateway_dispatch_failed")
             finally:
                 _current_event.reset(token);self._completion=None
 
@@ -181,6 +220,7 @@ class SquireAdapter(BasePlatformAdapter):
         # an action waits for approval/clarification, or both sides deadlock.
         _,completion=self._completion
         session_key=self._event_session_key(event)
+        owner=self._session_tasks.get(session_key)
         from gateway.run import _float_env
         timeout=_float_env("HERMES_AGENT_TIMEOUT",1800)
         started=time.monotonic()
@@ -188,10 +228,11 @@ class SquireAdapter(BasePlatformAdapter):
         notice_after=timeout+_STALL_NOTICE_GRACE_SECONDS
         next_notice_check=started+notice_after
         while not completion.is_set():
-            if session_key not in self._active_sessions or self._session_task_is_stale(session_key):
+            owner_exited=owner.done() if owner is not None else session_key not in self._active_sessions
+            if owner_exited:
                 # The upstream hook is best effort. Once its task has exited,
                 # keep the ambiguous turn fenced and report the interruption.
-                await self._persist(self.store.finish,event.message_id,False)
+                await self._finish_turn(event,False,reason="gateway_completion_missing")
                 return
             current=time.monotonic()
             if timeout>0 and current>=next_notice_check:
@@ -223,7 +264,7 @@ class SquireAdapter(BasePlatformAdapter):
                         await self.handle_message(reply)
                         # The inline control path does not fire processing hooks.
                         if not reply._gateway_accepted:await self._persist(self.store.finish,control["event_id"],True)
-                    except Exception:await self._persist(self.store.finish,control["event_id"],False)
+                    except Exception:await self._finish_turn(reply,False,reason="gateway_dispatch_failed")
                     finally:_current_event.reset(token)
             try:await asyncio.wait_for(completion.wait(),timeout=.2)
             except asyncio.TimeoutError:pass
@@ -236,11 +277,50 @@ class SquireAdapter(BasePlatformAdapter):
         try:return float(agent.get_activity_summary()["seconds_since_activity"])
         except Exception:return elapsed
 
+    def record_worker_outcome(self,event_id,outcome):
+        # The pinned runner records whether the actual worker future settled.
+        # Session cleanup and synthetic watchdog replies do not establish this.
+        event=_current_event.get()
+        if event is not None and event.message_id==event_id:
+            event.metadata["squire_worker_outcome"]=outcome
+
+    async def _finish_turn(self,event,success,**options):
+        event_id=event.metadata.get("squire_event_id",event.message_id)
+        return await self._persist(self.store.finish,event_id,success,**options)
+
     async def on_processing_complete(self,event,outcome):
         event_id=event.metadata.get("squire_event_id",event.message_id)
-        cancelled=outcome==ProcessingOutcome.CANCELLED or event.metadata.get("squire_delivery_expired",False)
-        await self._persist(self.store.finish,event_id,outcome==ProcessingOutcome.SUCCESS,cancelled=cancelled)
+        worker=event.metadata.get("squire_worker_outcome")
+        reason=getattr(event,"_gateway_completion_reason",None)
+        settled=worker in {"finished","failed"} or (worker is None and not getattr(event,"_heartbeat_execution_started",False))
+        if worker=="abandoned":
+            state=await self._finish_turn(event,False,reason="gateway_executor_abandoned")
+        elif event.metadata.get("squire_delivery_expired",False):
+            state=await self._finish_turn(event,False,cancelled=settled,reason="gateway_delivery_expired")
+        elif outcome==ProcessingOutcome.CANCELLED or reason=="gateway_cancelled":
+            state=await self._finish_turn(event,False,cancelled=settled and outcome==ProcessingOutcome.CANCELLED,reason="gateway_cancelled")
+        elif worker=="running":
+            state=await self._finish_turn(event,False,reason="gateway_completion_missing")
+        elif worker=="failed" or outcome==ProcessingOutcome.FAILURE:
+            terminal=settled and (worker=="failed" or reason in {"gateway_handler_failed","gateway_delivery_failed"})
+            if reason not in {"gateway_handler_failed","gateway_delivery_failed"}:
+                reason="gateway_handler_failed" if worker=="failed" else "gateway_completion_missing"
+            state=await self._finish_turn(event,False,terminal_failure=terminal,reason=reason,
+                                          notify_failure=not getattr(event,"_gateway_reply_delivered",False))
+        else:
+            state=await self._finish_turn(event,True)
+        if state is not None:event.metadata["squire_recorded_outcome"]=state
         if self._completion and self._completion[0]==event_id:self._completion[1].set()
+
+    async def _notify_turn_error(self,event,error):
+        if event.metadata.get("squire_event_id"):
+            if (event.metadata.get("squire_recorded_outcome")=="uncertain"
+                    and not getattr(event,"_gateway_reply_delivered",False)
+                    and not event.metadata.get("squire_uncertainty_notified")):
+                event.metadata["squire_uncertainty_notified"]=True
+                await self.send(event.source.chat_id,self.uncertain_turn_notice)
+            return None  # The terminal failure and safe reply were recorded atomically.
+        return await super()._notify_turn_error(event,error)
 
     async def _outbox_loop(self):
         while self._running:

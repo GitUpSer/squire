@@ -1,6 +1,7 @@
 """Invitation-only pilot signup and capability-scoped service APIs."""
 from __future__ import annotations
 import hmac
+import logging
 import re
 import secrets
 from datetime import datetime, timedelta
@@ -20,6 +21,7 @@ from control_api.pilot_security import *
 from control_api.clients.messaging import MessagingClient, send_auth_email
 
 router = APIRouter(prefix="/v1", tags=["pilot"])
+log = logging.getLogger(__name__)
 CONSENT = "pilot-2026-11-15"
 
 class Strict(BaseModel):
@@ -266,7 +268,14 @@ def runtime_heartbeat(runtime_id:str,body:Beat,request:Request,session:Session=D
     if body.deployment_generation!=runtime.deployment_generation: raise HTTPException(409,"superseded deployment heartbeat")
     runtime.ready=body.ready;runtime.model_ready=body.model_ready;runtime.last_seen_at=utcnow()
     if body.ready: runtime.state="ready"
-    session.add(runtime);session.commit();return {"accepted":True}
+    session.add(runtime);session.commit()
+    queue=request.headers.get("x-squire-pilot-queue","")
+    if re.fullmatch(r"[0-9]{1,3},[0-9]{1,3}",queue):
+        blocked,stalled=map(int,queue.split(","))
+        if blocked<=200 and stalled<=200:
+            log.warning("pilot inbox %s runtime_id=%s generation=%d blocked=%d stalled=%d",
+                        "degraded" if blocked or stalled else "clear",runtime_id,body.deployment_generation,blocked,stalled)
+    return {"accepted":True}
 
 class FounderImport(Email):
     tenant_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{8,64}$")

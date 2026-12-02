@@ -17,7 +17,7 @@ def register(ctx):
     if scope.kind=="dm":
         from .guardrails.policy import register as register_guardrails
         register_guardrails(ctx)
-    from .adapter import SquireAdapter,standalone_send
+    from .adapter import SquireAdapter,_current_event,standalone_send
     registration=ctx.register_platform("squire","Squire",SquireAdapter,lambda:True,
         validate_config=lambda _:bool(os.environ.get("SQUIRE_RUNTIME_ID")),
         is_connected=lambda _:bool(os.environ.get("SQUIRE_RUNTIME_ID")),
@@ -28,8 +28,12 @@ def register(ctx):
         validate_target_ref_fn=lambda target:target==scope.conversation_id)
     if registration is None:raise RuntimeError("Squire platform registration rejected")
 
+    def current_event_id():
+        event=_current_event.get()
+        return event.metadata.get("squire_event_id") if event else None
+
     def pre_tool(tool_name,args=None,tool_call_id="",**kwargs):
-        active=store.active_event()
+        active=current_event_id()
         if active and active.startswith("approval:"):
             from .client import Broker
             try:
@@ -40,10 +44,17 @@ def register(ctx):
                 return {"action":"block","message":"Current approval could not be verified; no private action is authorized."}
         if scope.kind=="group" and tool_name not in GROUP_TOOLS:
             return {"action":"block","message":"This group agent cannot access private accounts, files, browsers, shells or external destinations. Request an owner-approved private action instead."}
-        if store.tool_start(tool_name,args or {},tool_call_id) is False:
-            return {"action":"block","message":"This tool operation was already attempted. Its outcome must be reconciled before retrying."}
+        if active:
+            try:allowed=store.tool_start(tool_name,args or {},tool_call_id,event_id=active)
+            except Exception:
+                # Hermes isolates hook exceptions. Return a veto so an unrecorded
+                # tool cannot run if the durable ledger is temporarily unavailable.
+                return {"action":"block","message":"This tool could not be recorded safely. It was not run."}
+            if not allowed:
+                return {"action":"block","message":"This tool operation was already attempted or its turn has ended."}
     def post_tool(tool_name,args=None,tool_call_id="",**kwargs):
-        store.tool_finish(tool_name,args or {},tool_call_id)
+        active=current_event_id()
+        if active:store.tool_finish(tool_name,args or {},tool_call_id,event_id=active)
     ctx.register_hook("pre_tool_call",pre_tool)
     ctx.register_hook("post_tool_call",post_tool)
 
@@ -52,8 +63,8 @@ def register(ctx):
         if scope.kind!="group":return json.dumps({"error":"only approved groups can request private actions"})
         summary=str(args.get("summary","")).strip()
         if not summary or len(summary)>2000:return json.dumps({"error":"provide a bounded action description"})
-        active=store.active_event()
-        if not active:return json.dumps({"error":"an active group request is required"})
+        active=current_event_id()
+        if not active or not store.execution_allowed(active):return json.dumps({"error":"an active group request is required"})
         key=hashlib.sha256((active+":"+summary).encode()).hexdigest()
         try:return json.dumps(Broker(scope).request("POST","/v1/approvals",{"request_key":key,"summary":summary}))
         except BrokerError:return json.dumps({"error":"approval service unavailable; no action has been authorized"})

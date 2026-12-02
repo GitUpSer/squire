@@ -10,6 +10,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 log=logging.getLogger(__name__)
+_FAILURE_REASONS={"gateway_dispatch_failed","gateway_completion_missing","gateway_cancelled",
+                  "gateway_delivery_expired","gateway_handler_failed","gateway_delivery_failed",
+                  "gateway_executor_abandoned"}
 
 class ScopeError(ValueError): pass
 class QueueFull(RuntimeError): pass
@@ -35,6 +38,9 @@ class Store:
               operation_id TEXT PRIMARY KEY,event_id TEXT NOT NULL,tool_name TEXT NOT NULL,
               argument_digest TEXT NOT NULL,state TEXT NOT NULL,started REAL NOT NULL,finished REAL);
             CREATE TABLE IF NOT EXISTS runtime (id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,generation INTEGER,ready INTEGER,model_ready INTEGER,updated REAL);
+            CREATE INDEX IF NOT EXISTS inbox_state_sequence ON inbox(state,sequence);
+            CREATE INDEX IF NOT EXISTS tools_event_id ON tools(event_id);
+            CREATE INDEX IF NOT EXISTS outbox_pending_created ON outbox(created) WHERE state='pending';
             ''')
             db.execute("BEGIN IMMEDIATE")
             if "owner_provider" not in {row[1] for row in db.execute("PRAGMA table_info(runtime)")}:
@@ -90,6 +96,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             counts={"pending":0,"running":0,"uncertain":0}
             failures={"process_interrupted":0,"execution_outcome_unknown":0,"other":0}
+            failures.update(dict.fromkeys(sorted(_FAILURE_REASONS),0))
             for state,failure,count in db.execute("""SELECT state,failure,COUNT(*) FROM inbox
                 WHERE state IN ('pending','running','uncertain') GROUP BY state,failure"""):
                 counts[state]+=count
@@ -105,6 +112,10 @@ class Store:
     def claim(self):
         notice=None
         with self.db() as db:
+            # Most polls have no work. A new arrival after this read is picked
+            # up next poll. All decisions to claim or notify still take the lock.
+            if not db.execute("SELECT 1 FROM inbox WHERE state IN ('pending','uncertain') LIMIT 1").fetchone():
+                return None
             db.execute("BEGIN IMMEDIATE")
             # One uncertain operation blocks later execution until explicit reconciliation.
             if db.execute("SELECT 1 FROM inbox WHERE state='uncertain' LIMIT 1").fetchone():
@@ -131,7 +142,10 @@ class Store:
     def notify_waiting(self,event_id):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone():return
+            row=db.execute("SELECT failure FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone()
+            if row is None:return
+            if row["failure"]!="gateway_waiting":
+                db.execute("UPDATE inbox SET failure='gateway_waiting' WHERE event_id=?",(event_id,))
             notice=self._queue_status_notice(db,"running")
         if notice:log.warning("Squire queued inbox status notice: kind=%s count=1",notice)
 
@@ -142,27 +156,28 @@ class Store:
             WHERE state IN ('pending',?) AND event_id NOT LIKE 'approval:%'
             ORDER BY state='pending' DESC,sequence DESC""",(state,))
         for row in rows:
-            event=self._decode_event(row)
-            if event is None or not isinstance(event.get("conversation_id"),str):continue
-            deadline=event["payload"].get("expires_at",0)
-            if deadline is not None and type(deadline) is not int:continue
-            if expired(deadline):continue
             if state=="running":
-                prefix="waiting:"
+                kind="waiting"
                 text="A task is taking longer than expected, so I’m holding any queued messages until it finishes."
             else:
-                prefix="blocked:" if row["state"]=="pending" else "recovery:"
+                kind="blocked" if row["state"]=="pending" else "recovery"
                 text="An earlier task may have taken an action before it was interrupted. I’ve paused queued work until the pilot operator can review that task."
-            event_id=row["event_id"]
-            key=prefix+event_id
-            if len(key)>200:key=prefix+hashlib.sha256(event_id.encode()).hexdigest()
-            payload={"conversation_id":event["conversation_id"],"response_key":key,
-                "text":text,
-                "priority":"interactive","cause_event_id":event_id,"_expires_at":deadline}
-            # The previous startup recovery path used the same key with different text.
-            inserted=db.execute("INSERT OR IGNORE INTO outbox(response_key,payload,created) VALUES(?,?,?)",
-                                (key,json.dumps(payload,sort_keys=True,separators=(",",":")),time.time())).rowcount
-            return prefix[:-1] if inserted else None
+            inserted=self._queue_event_notice(db,row,kind,text)
+            if inserted is not None:return kind if inserted else None
+
+    def _queue_event_notice(self,db,row,kind,text):
+        event=self._decode_event(row)
+        if event is None or not isinstance(event.get("conversation_id"),str):return None
+        deadline=event["payload"].get("expires_at",0)
+        if (deadline is not None and type(deadline) is not int) or expired(deadline):return None
+        event_id=row["event_id"]
+        key=kind+":"+event_id
+        if len(key)>200:key=kind+":"+hashlib.sha256(event_id.encode()).hexdigest()
+        payload={"conversation_id":event["conversation_id"],"response_key":key,"text":text,
+            "priority":"interactive","cause_event_id":event_id,"_expires_at":deadline}
+        # Older releases could queue the recovery key with different text.
+        return bool(db.execute("INSERT OR IGNORE INTO outbox(response_key,payload,created) VALUES(?,?,?)",
+            (key,json.dumps(payload,sort_keys=True,separators=(",",":")),time.time())).rowcount)
 
     def claim_control(self,predicate):
         """Owner control replies may resolve an approval while its turn is waiting."""
@@ -184,15 +199,30 @@ class Store:
             return json.loads(row[0])["payload"].get("expires_at",0) if row else 0
 
     def defer(self,event_id):
-        with self.db() as db:db.execute("UPDATE inbox SET state='pending',started=NULL WHERE event_id=? AND state='running'",(event_id,))
+        with self.db() as db:db.execute("UPDATE inbox SET state='pending',started=NULL,failure=NULL WHERE event_id=? AND state='running'",(event_id,))
 
-    def finish(self,event_id,success,*,cancelled=False):
+    def finish(self,event_id,success,*,cancelled=False,terminal_failure=False,reason=None,notify_failure=True):
+        """Fence unknown work. Only a confirmed terminal outcome with no tool record can skip review."""
+        notice=False
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            state="done" if success else "uncertain"
-            if cancelled and not db.execute("SELECT 1 FROM tools WHERE event_id=? LIMIT 1",(event_id,)).fetchone():
-                state="cancelled"
-            db.execute("UPDATE inbox SET state=?,finished=?,failure=? WHERE event_id=? AND state='running'",(state,time.time(),"execution_outcome_unknown" if state=="uncertain" else None,event_id))
+            state,failure=("done",None) if success else ("uncertain","execution_outcome_unknown")
+            if not success and (cancelled or terminal_failure) and not db.execute(
+                "SELECT 1 FROM tools WHERE event_id=? LIMIT 1",(event_id,)
+            ).fetchone():
+                state,failure=("cancelled",None) if cancelled else ("failed","terminal_turn_failure")
+            if failure and reason in _FAILURE_REASONS:failure=reason
+            changed=db.execute("UPDATE inbox SET state=?,finished=?,failure=? WHERE event_id=? AND state='running'",
+                (state,time.time(),failure,event_id)).rowcount
+            if not changed:return None
+            if state=="failed" and notify_failure and not event_id.startswith("approval:"):
+                # Record the notice in the same transaction as the turn outcome.
+                row=db.execute("SELECT event_id,payload FROM inbox WHERE event_id=?",(event_id,)).fetchone()
+                notice=self._queue_event_notice(db,row,"failed","I couldn’t complete that request. I’ll continue with any other messages you’ve sent.")
+        if state in {"failed","uncertain"}:
+            event_ref=hashlib.sha256(event_id.encode()).hexdigest()[:16]
+            log.warning("Squire turn %s: event_ref=%s reason=%s notice_queued=%s",state,event_ref,failure,bool(notice))
+        return state
 
     def resolve(self,event_id):
         with self.db() as db:
@@ -218,38 +248,43 @@ class Store:
     def status(self,generation):
         with self.db() as db:
             row=db.execute("SELECT * FROM runtime WHERE id=1").fetchone()
-            uncertain=db.execute("SELECT COUNT(*) FROM inbox WHERE state='uncertain'").fetchone()[0]
+            uncertain,stalled=db.execute("""SELECT COUNT(CASE WHEN state='uncertain' THEN 1 END),
+                COUNT(CASE WHEN state='running' AND failure='gateway_waiting' THEN 1 END) FROM inbox
+                WHERE state IN ('uncertain','running')""").fetchone()
             alive=False
             if row and row["generation"]==generation:
                 try: os.kill(row["pid"],0);alive=True
                 except (ProcessLookupError,PermissionError): pass
             ready=bool(alive and row["ready"] and row["model_ready"])
             owner=row["owner_provider"] if ready and 0<=time.time()-row["updated"]<=60 else None
-            return {"ready":bool(alive and row["ready"]),"model_ready":ready,"deployment_generation":generation,"uncertain":uncertain,"owner_provider":owner}
+            return {"ready":bool(alive and row["ready"]),"model_ready":ready,"deployment_generation":generation,
+                    "uncertain":uncertain,"stalled":stalled,"owner_provider":owner}
 
     def mark_runtime(self,generation,ready,model_ready,owner_provider=None):
         if owner_provider not in {None,"anthropic","openai","chatgpt"}:raise ValueError("invalid owner provider")
         with self.db() as db: db.execute("INSERT OR REPLACE INTO runtime(id,pid,generation,ready,model_ready,updated,owner_provider) VALUES(1,?,?,?,?,?,?)",(os.getpid(),generation,int(ready),int(model_ready),time.time(),owner_provider))
 
-    def active_event(self):
+    def execution_allowed(self,event_id,*,require_head=False):
         with self.db() as db:
-            row=db.execute("SELECT event_id FROM inbox WHERE state='running' ORDER BY sequence LIMIT 1").fetchone()
-            return row[0] if row else None
+            return db.execute("""SELECT 1 FROM inbox AS claimed WHERE event_id=? AND state='running'
+                AND (NOT ? OR NOT EXISTS (SELECT 1 FROM inbox AS blocker
+                    WHERE blocker.state='uncertain'
+                        OR (blocker.state='running' AND blocker.sequence<claimed.sequence)))""",
+                (event_id,require_head)).fetchone() is not None
 
-    def tool_start(self,tool_name,args,call_id):
-        event_id=self.active_event()
-        if not event_id:return None
+    def tool_start(self,tool_name,args,call_id,*,event_id):
         digest=hashlib.sha256(json.dumps(args,sort_keys=True,default=str).encode()).hexdigest()
         operation=hashlib.sha256((event_id+":"+str(call_id)+":"+tool_name+":"+digest).encode()).hexdigest()
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A real tool start and a no-tool completion cannot both win.
+            if not db.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone():return False
             prior=db.execute("SELECT state FROM tools WHERE operation_id=?",(operation,)).fetchone()
             if prior:return False
             db.execute("INSERT INTO tools VALUES(?,?,?,?,?,?,NULL)",(operation,event_id,tool_name,digest,"running",time.time()))
         return operation
 
-    def tool_finish(self,tool_name,args,call_id):
-        event_id=self.active_event()
-        if not event_id:return
+    def tool_finish(self,tool_name,args,call_id,*,event_id):
         digest=hashlib.sha256(json.dumps(args,sort_keys=True,default=str).encode()).hexdigest()
         operation=hashlib.sha256((event_id+":"+str(call_id)+":"+tool_name+":"+digest).encode()).hexdigest()
         with self.db() as db:db.execute("UPDATE tools SET state='done',finished=? WHERE operation_id=?",(time.time(),operation))
