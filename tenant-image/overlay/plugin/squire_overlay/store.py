@@ -1,12 +1,15 @@
 """Commit-before-ack inbox and outbox; never repeat uncertain agent/tool execution."""
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+log=logging.getLogger(__name__)
 
 class ScopeError(ValueError): pass
 class QueueFull(RuntimeError): pass
@@ -85,27 +88,38 @@ class Store:
     def recover(self):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            counts={"pending":0,"running":0,"uncertain":0}
+            failures={"process_interrupted":0,"execution_outcome_unknown":0,"other":0}
+            for state,failure,count in db.execute("""SELECT state,failure,COUNT(*) FROM inbox
+                WHERE state IN ('pending','running','uncertain') GROUP BY state,failure"""):
+                counts[state]+=count
+                if failure:failures[failure if failure in failures else "other"]+=count
             rows=db.execute("SELECT event_id FROM inbox WHERE state='running'").fetchall()
             db.execute("UPDATE inbox SET state='uncertain',failure='process_interrupted' WHERE state='running'")
             db.execute("UPDATE tools SET state='uncertain' WHERE state='running'")
-            return [row[0] for row in rows]
+        report=log.warning if counts["pending"] or counts["running"] or counts["uncertain"] else log.info
+        report("Squire inbox before recovery: pending=%d running=%d uncertain=%d failure_counts=%s",
+                 counts["pending"],counts["running"],counts["uncertain"],failures)
+        return [row[0] for row in rows]
 
     def claim(self):
+        notice=None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             # One uncertain operation blocks later execution until explicit reconciliation.
             if db.execute("SELECT 1 FROM inbox WHERE state='uncertain' LIMIT 1").fetchone():
-                self._queue_status_notice(db,"uncertain")
-                return None
-            if db.execute("SELECT 1 FROM inbox WHERE state='running' LIMIT 1").fetchone(): return None
-            row=db.execute("SELECT event_id,payload FROM inbox WHERE state='pending' ORDER BY sequence LIMIT 1").fetchone()
-            if not row:return None
-            event=self._decode_event(row)
-            if event is None:
-                db.execute("UPDATE inbox SET state='cancelled',finished=?,failure='invalid_stored_event' WHERE event_id=?",(time.time(),row[0]))
-                return None
-            db.execute("UPDATE inbox SET state='running',started=? WHERE event_id=?",(time.time(),row[0]))
-            return event
+                notice=self._queue_status_notice(db,"uncertain")
+            elif not db.execute("SELECT 1 FROM inbox WHERE state='running' LIMIT 1").fetchone():
+                row=db.execute("SELECT event_id,payload FROM inbox WHERE state='pending' ORDER BY sequence LIMIT 1").fetchone()
+                if not row:return None
+                event=self._decode_event(row)
+                if event is None:
+                    db.execute("UPDATE inbox SET state='cancelled',finished=?,failure='invalid_stored_event' WHERE event_id=?",(time.time(),row[0]))
+                    return None
+                db.execute("UPDATE inbox SET state='running',started=? WHERE event_id=?",(time.time(),row[0]))
+                return event
+        if notice:log.warning("Squire queued inbox status notice: kind=%s count=1",notice)
+        return None
 
     @staticmethod
     def _decode_event(row):
@@ -117,8 +131,9 @@ class Store:
     def notify_waiting(self,event_id):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone():
-                self._queue_status_notice(db,"running")
+            if not db.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone():return
+            notice=self._queue_status_notice(db,"running")
+        if notice:log.warning("Squire queued inbox status notice: kind=%s count=1",notice)
 
     def _queue_status_notice(self,db,state):
         # Use the latest unexpired customer message so an old blocker or a
@@ -145,9 +160,9 @@ class Store:
                 "text":text,
                 "priority":"interactive","cause_event_id":event_id,"_expires_at":deadline}
             # The previous startup recovery path used the same key with different text.
-            db.execute("INSERT OR IGNORE INTO outbox(response_key,payload,created) VALUES(?,?,?)",
-                       (key,json.dumps(payload,sort_keys=True,separators=(",",":")),time.time()))
-            return
+            inserted=db.execute("INSERT OR IGNORE INTO outbox(response_key,payload,created) VALUES(?,?,?)",
+                                (key,json.dumps(payload,sort_keys=True,separators=(",",":")),time.time())).rowcount
+            return prefix[:-1] if inserted else None
 
     def claim_control(self,predicate):
         """Owner control replies may resolve an approval while its turn is waiting."""

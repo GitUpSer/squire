@@ -49,12 +49,27 @@ class Admission:
 
 
 def container_available_mb(root: Path = Path("/sys/fs/cgroup")) -> Optional[int]:
-    """Remaining cgroup-v2 memory, rather than the host's free RAM."""
+    """Estimate cgroup-v2 headroom using clean, inactive file cache."""
     try:
         maximum = (root / "memory.max").read_text().strip()
-        if maximum == "max": return None
-        return max(0, (int(maximum) - int((root / "memory.current").read_text())) // (1024 * 1024))
-    except (OSError, ValueError): return None
+        if maximum == "max":
+            return None
+        limit = int(maximum)
+        current = int((root / "memory.current").read_text())
+    except (OSError, ValueError):
+        return None
+
+    reclaimable = 0
+    try:
+        stats = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        # The kernel tracks tmpfs/shared memory on anonymous LRUs. Only count
+        # inactive file pages and conservatively deduct all dirty and writeback pages.
+        inactive, dirty, writeback = (int(stats[key]) for key in ("inactive_file", "file_dirty", "file_writeback"))
+        if min(inactive, dirty, writeback) >= 0:
+            reclaimable = min(current, max(0, inactive - dirty - writeback))
+    except (OSError, ValueError, KeyError):
+        pass
+    return max(0, (limit - current + reclaimable) // (1024 * 1024))
 
 
 def read_host() -> Readings:

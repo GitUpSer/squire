@@ -22,10 +22,11 @@ def needs_browser_endpoint(cfg, envpath):
 
     browser=cfg.get("browser")
     browser=browser if isinstance(browser,dict) else {}
-    if browser.get("cdp_url") or str(browser.get("use_gateway")).strip().lower() in {"true","1","yes","on"}:
+    if str(browser.get("cdp_url") or "").strip() or str(browser.get("use_gateway")).strip().lower() in {"true","1","yes","on"}:
         return False
     provider=str(browser.get("cloud_provider") or "").strip().lower()
-    if provider not in {"","camofox"} or (not provider and browser.get("backend")=="browser-use"):
+    backend=str(browser.get("backend") or "").strip().lower()
+    if provider not in {"","camofox"} or (not provider and backend=="browser-use"):
         return False
     env=dotenv_values(envpath,interpolate=False)
     return not any((env.get(key,os.environ.get(key)) or "").strip() for key in ("CAMOFOX_URL","BROWSER_CDP_URL"))

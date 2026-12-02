@@ -9,9 +9,11 @@ The verified browser archive contains `fontconfigs/`; the image adds the
 `fontconfig` alias expected by camoufox-js 0.11.1 and the Camofox external-bundle
 adapter, retaining the archive's OS-specific fonts configuration unchanged.
 
-The image build starts the actual server as `hermes`, launches the actual browser,
-loads a local synthetic page, and verifies its snapshot. This is an availability
-gate, not a static import check. Linux/amd64 is required, matching the tenant image.
+The image build starts the server as `hermes` with external networking disabled,
+launches the browser, loads a local synthetic page, and verifies its snapshot.
+Linux/amd64 is required, matching the tenant image.
+uBlock Origin 1.77.4 is bundled and checked against Mozilla's published SHA256.
+First navigation uses the pinned add-on from the image without a runtime download.
 
 Each private runtime has its own supervised server at **127.0.0.1:9377**.
 Group runtimes exit before reading any browser state or starting a process.

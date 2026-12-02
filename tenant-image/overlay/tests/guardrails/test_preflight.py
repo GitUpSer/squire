@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from squire_overlay.guardrails import preflight as P
 
 
@@ -22,6 +24,36 @@ def test_refuses_new_browser_launch_under_load():
 def test_refuses_when_memory_low_or_swap_heavy():
     assert P.admit(_r(avail_mb=200)).reason == "host_pressure_memory"
     assert P.admit(_r(swap_used_pct=85)).reason == "host_pressure_swap"
+
+
+@pytest.mark.parametrize(("inactive", "dirty", "writeback", "expected"), [
+    (650, 80, 20, 555),
+    (650, 160, 30, 465),
+    (100, 120, 30, 5),
+])
+def test_cgroup_headroom_accounts_for_clean_inactive_cache(tmp_path, inactive, dirty, writeback, expected):
+    mib = 1024 ** 2
+    (tmp_path / "memory.max").write_text(str(2048 * mib))
+    (tmp_path / "memory.current").write_text(str(2043 * mib))
+    (tmp_path / "memory.stat").write_text(
+        f"inactive_file {inactive * mib}\nfile_dirty {dirty * mib}\nfile_writeback {writeback * mib}\n"
+        f"active_file {500 * mib}\nshmem {190 * mib}\ninactive_anon {200 * mib}\n")
+
+    available = P.container_available_mb(tmp_path)
+
+    assert available == expected
+    assert P.admit(_r(avail_mb=available)).allowed == (expected >= P.MIN_AVAIL_MB)
+
+
+@pytest.mark.parametrize("stats", [None, "inactive_file 999999999", "file_dirty invalid"])
+def test_missing_or_invalid_cgroup_stats_do_not_assume_cache_reclaim(tmp_path, stats):
+    mib = 1024 ** 2
+    (tmp_path / "memory.max").write_text(str(2048 * mib))
+    (tmp_path / "memory.current").write_text(str(2043 * mib))
+    if stats is not None:
+        (tmp_path / "memory.stat").write_text(stats)
+
+    assert P.container_available_mb(tmp_path) == 5
 
 
 def test_refuses_more_chromium_than_cap():

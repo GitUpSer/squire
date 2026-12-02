@@ -22,12 +22,17 @@ def test_commit_dedup_scope_and_conflict(scope):
     assert store.claim() is None
 
 
-def test_restart_never_reexecutes_uncertain_tool(scope):
+def test_restart_never_reexecutes_uncertain_tool(scope,caplog):
     store=Store(scope.database);store.accept([event(scope),event(scope,"two")],scope)
     store.claim();assert store.tool_start("terminal",{"command":"external action"},"call1")
     restarted=Store(scope.database)
-    assert restarted.recover()==["one"]
-    assert restarted.claim() is None
+    with caplog.at_level("INFO",logger="squire_overlay.store"):
+        assert restarted.recover()==["one"]
+        assert restarted.claim() is None
+        assert restarted.claim() is None
+    assert "pending=1 running=1 uncertain=0" in caplog.text
+    assert caplog.text.count("kind=blocked count=1")==1
+    assert "external action" not in caplog.text and "Hello" not in caplog.text
     assert restarted.resolve("one")
     assert restarted.claim()["event_id"]=="two"
 
@@ -370,7 +375,8 @@ def test_cancelled_turn_only_pauses_if_tool_outcome_needs_review(scope,used_tool
 
 
 @pytest.mark.asyncio
-async def test_live_stall_notifies_queued_customer_without_releasing_turn(hermes,scope,monkeypatch):
+@pytest.mark.parametrize("stop",[False,True])
+async def test_live_stall_notifies_queued_customer_without_releasing_turn(hermes,scope,monkeypatch,stop):
     from gateway.config import PlatformConfig
     from squire_overlay.adapter import SquireAdapter
     monkeypatch.setenv("HERMES_AGENT_TIMEOUT","0.05")
@@ -395,14 +401,56 @@ async def test_live_stall_notifies_queued_customer_without_releasing_turn(hermes
         notice=json.loads(adapter.store.outbox()["payload"])
         assert notice["response_key"]=="waiting:two" and notice["cause_event_id"]=="two"
         assert not adapter.store.resolve("one") and seen==["one"]
-        release.set()
+        if stop:
+            command=event(scope,"stop")
+            command["payload"]["text"]="/stop"
+            adapter.store.accept([command],scope)
+        else:release.set()
+        expected_states=["cancelled","done","done"] if stop else ["done","done"]
         async with asyncio.timeout(5):
             while True:
                 with adapter.store.db() as db:
                     states=[row[0] for row in db.execute("SELECT state FROM inbox ORDER BY sequence")]
-                if states==["done","done"]:break
+                if states==expected_states:break
                 await asyncio.sleep(.025)
-        assert seen==["one","two"]
+        assert seen==(["one","stop","two"] if stop else ["one","two"])
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_next_turn_waits_for_successful_session_cleanup(hermes,scope,monkeypatch):
+    from gateway.config import PlatformConfig
+    from squire_overlay.adapter import SquireAdapter
+    adapter=SquireAdapter(PlatformConfig())
+    cleaning=asyncio.Event()
+    release=asyncio.Event()
+    seen=[]
+
+    async def handler(message):
+        seen.append(message.message_id)
+        return "A reply"
+
+    async def cleanup(*args):
+        cleaning.set()
+        await release.wait()
+
+    adapter.set_message_handler(handler)
+    monkeypatch.setattr(adapter,"_fire_post_delivery_callback",cleanup)
+    monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
+    monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
+    adapter.store.accept([event(scope),event(scope,"two")],scope)
+    await adapter.connect()
+    try:
+        await asyncio.wait_for(cleaning.wait(),5)
+        await asyncio.sleep(.3)
+        with adapter.store.db() as db:
+            assert [row[0] for row in db.execute("SELECT state FROM inbox ORDER BY sequence")]==["done","pending"]
+        assert seen==["one"]
+        release.set()
+        async with asyncio.timeout(5):
+            while seen!=["one","two"]:await asyncio.sleep(.025)
     finally:
         release.set()
         await adapter.disconnect()
