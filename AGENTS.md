@@ -50,6 +50,8 @@ These are my global preferences. Project-level AGENTS.md files take precedence f
 
 ## Subagents & Parallelism
 
+- Use Astra as the primary model for orchestration, design decisions, and final review. Delegate the main coding work to lower-cost Sol subagents. Astra should inspect their diffs and independently verify behavior before accepting the changes.
+
 - Use the primary agent as the orchestrator whenever practical. Delegate research, exploration, implementation, and verification to subagents so detailed work does not crowd the main conversation and context.
 - Keep the primary agent responsible for task decomposition, coordination, integration, and reviewing the final result.
 - Actively look for independent units of work and dispatch them to subagents in parallel when they have no shared-state conflicts or sequential dependencies.
