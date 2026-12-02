@@ -58,3 +58,89 @@ def test_browser_process_gets_no_model_or_messaging_credentials(monkeypatch):
     env=browser_environment()
     assert 'must-not-reach-browser' not in env.values()
     assert env['CAMOFOX_API_KEY']=='browser-only-key'
+
+
+@pytest.mark.parametrize("provider", [{}, {"cloud_provider": "camofox"}])
+def test_dm_bootstrap_points_hermes_at_local_browser(scope, tmp_path, provider):
+    import yaml
+    from squire_overlay.bootstrap import prepare
+
+    config = scope.home / "config.yaml"
+    browser = {**provider, "camofox": {"user_id": "existing-browser-profile"}}
+    config.write_text(yaml.safe_dump({"browser": browser}))
+    env = scope.home / ".env"
+    unsealed = tmp_path / "unsealed.env"
+    unsealed.write_text("export CAMOFOX_URL=''\n"
+                        "CAMOFOX_USER_ID=existing-browser-profile\n")
+    env.symlink_to(unsealed)
+
+    prepare()
+    prepare()
+
+    assert yaml.safe_load(config.read_text())["browser"] == browser
+    assert env.is_symlink()
+    assert env.read_text().splitlines() == [
+        "CAMOFOX_USER_ID=existing-browser-profile",
+        "CAMOFOX_URL=http://127.0.0.1:9377",
+    ]
+
+
+@pytest.mark.parametrize(("browser", "browser_env"), [
+    ({"cloud_provider": "browserbase"}, ""),
+    ({"backend": "browser-use"}, ""),
+    ({"use_gateway": True}, ""),
+    ({"cdp_url": "http://chosen-host:9222"}, ""),
+    ({}, "BROWSER_CDP_URL=http://chosen-host:9222\n"),
+    ({"cloud_provider": "camofox"}, "CAMOFOX_URL=http://chosen-host:9377\n"),
+])
+def test_dm_bootstrap_preserves_explicit_browser_backend(scope, browser, browser_env):
+    import yaml
+    from squire_overlay.bootstrap import prepare
+
+    config = scope.home / "config.yaml"
+    config.write_text(yaml.safe_dump({"browser": browser}))
+    env = scope.home / ".env"
+    env.write_text(browser_env + "ANTHROPIC_API_KEY=test-model-key\n")
+
+    prepare()
+
+    assert yaml.safe_load(config.read_text())["browser"] == browser
+    assert env.read_text() == browser_env + "ANTHROPIC_API_KEY=test-model-key\n"
+
+
+def test_group_bootstrap_does_not_configure_browser(scope, monkeypatch):
+    import yaml
+    from squire_overlay.bootstrap import prepare
+
+    monkeypatch.setenv("SQUIRE_RUNTIME_KIND", "group")
+    env = scope.home / ".env"
+    env.write_text("CAMOFOX_URL=http://old-browser:9377\nANTHROPIC_API_KEY=test-model-key\n")
+
+    prepare()
+
+    config = yaml.safe_load((scope.home / "config.yaml").read_text())
+    assert config["platform_toolsets"]["squire"] == ["memory", "squire-group"]
+    assert "browser" not in config
+    assert env.read_text() == "ANTHROPIC_API_KEY=test-model-key\n"
+
+
+def test_pinned_hermes_advertises_browser_tools_after_bootstrap(hermes, scope, monkeypatch):
+    from hermes_cli.config import load_config
+    from hermes_cli.env_loader import load_hermes_dotenv
+    from hermes_cli.tools_config import _get_platform_tools
+    from squire_overlay.bootstrap import prepare
+    from tools.browser_camofox import get_camofox_url, is_camofox_mode
+    from tools.browser_tool_install import check_browser_requirements
+
+    monkeypatch.setenv("CAMOFOX_URL", "")
+    monkeypatch.setenv("BROWSER_CDP_URL", "")
+    (scope.home / ".env").write_text("")
+    assert not is_camofox_mode()
+
+    prepare()
+    load_hermes_dotenv(hermes_home=scope.home, load_external_secrets=False)
+
+    assert get_camofox_url() == "http://127.0.0.1:9377"
+    assert is_camofox_mode()
+    assert "browser" in _get_platform_tools(load_config(), "squire")
+    assert check_browser_requirements()

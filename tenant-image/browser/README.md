@@ -9,16 +9,20 @@ The verified browser archive contains `fontconfigs/`; the image adds the
 `fontconfig` alias expected by camoufox-js 0.11.1 and the Camofox external-bundle
 adapter, retaining the archive's OS-specific fonts configuration unchanged.
 
-The image build starts the actual server as `hermes`, launches the actual browser,
-loads a local synthetic page, and verifies its snapshot. This is an availability
-gate, not a static import check. Linux/amd64 is required, matching the tenant image.
+The image build starts the server as `hermes` with external networking disabled,
+launches the browser, loads a local synthetic page, and verifies its snapshot.
+Linux/amd64 is required, matching the tenant image.
+uBlock Origin 1.77.4 is bundled and checked against Mozilla's published SHA256.
+First navigation uses the pinned add-on from the image without a runtime download.
 
 Each private runtime has its own supervised server at **127.0.0.1:9377**.
 Group runtimes exit before reading any browser state or starting a process.
 The source service's blanket `pkill`/X-display deletion is not copied. The server's
 public-listener default is replaced by a source-checked loopback bind. Crash
-reporting/Sentry and the external VNC viewer are disabled; no public port/tunnel
-is created. Existing Hermes backend selection is preserved, not forcibly switched.
+reporting/Sentry and the external VNC viewer are disabled. Private pilot startup
+sets `CAMOFOX_URL=http://127.0.0.1:9377` for Hermes when no browser backend
+is explicitly selected, or when Camofox is selected without an endpoint.
+Explicit browser backends, endpoints, and profile identities are preserved.
 
 Browser profile cookies, localStorage, cookie imports, checkpoints and private
 files live only in an owner-only tmpfs directory. Every five seconds and at orderly

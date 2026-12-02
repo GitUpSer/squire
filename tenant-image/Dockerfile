@@ -405,11 +405,18 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
  && test -f /opt/squire/camoufox/fontconfigs/linux/fonts.conf \
  && ln -s fontconfigs /opt/squire/camoufox/fontconfig \
  && printf '%s\n' '{"version":"135.0.1","release":"beta.24"}' > /opt/squire/camoufox/version.json \
+ && curl --fail --location --retry 3 https://addons.mozilla.org/firefox/downloads/file/5316374/ublock_origin-1.77.4.xpi -o /tmp/ublock-origin.xpi \
+ && echo '5ffd52b863d5a02a639423e90252f7a7f8866c5599e360970f4d1f69dfc4b74a  /tmp/ublock-origin.xpi' | sha256sum --check - \
+ && mkdir -p /opt/squire/camoufox/addons/UBO \
+ && unzip -q /tmp/ublock-origin.xpi -d /opt/squire/camoufox/addons/UBO \
  && chmod -R a+rX /opt/squire/camofox /opt/squire/camoufox \
  && chmod 0755 /opt/squire/camoufox/camoufox /opt/squire/camoufox/camoufox-bin \
- && rm /tmp/camofox.tgz /tmp/camoufox.zip
-ENV CAMOUFOX_EXECUTABLE=/opt/squire/camoufox/camoufox-bin
-RUN runuser -u hermes -- /opt/squire/venv/bin/python /opt/squire/browser-build/smoke.py
+ && rm /tmp/camofox.tgz /tmp/camoufox.zip /tmp/ublock-origin.xpi
+# camoufox-js also resolves default add-ons here. A fresh runtime home needs
+# neither a browser nor an add-on download before serving its first navigation.
+ENV CAMOUFOX_INSTALL_DIR=/opt/squire/camoufox \
+    CAMOUFOX_EXECUTABLE=/opt/squire/camoufox/camoufox-bin
+RUN --network=none runuser -u hermes -- /opt/squire/venv/bin/python /opt/squire/browser-build/smoke.py
 
 # ---------------------------------------------------------------------------
 # 4. Squire runtime files

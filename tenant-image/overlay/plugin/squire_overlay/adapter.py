@@ -4,20 +4,24 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import logging
 import os
+import sqlite3
 import time
 import hmac
-from urllib.parse import urlsplit
+from urllib.parse import quote,urlsplit
 from datetime import datetime,timezone
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from .config import RuntimeConfig
 from .store import Store,expired
-from .client import Broker
+from .client import Broker,BrokerError
 
 _current_event=contextvars.ContextVar("squire_event",default=None)
 _final_send=contextvars.ContextVar("squire_final_send",default=False)
+log=logging.getLogger(__name__)
+_STALL_NOTICE_GRACE_SECONDS=10
 
 
 def model_configured(config):
@@ -82,9 +86,7 @@ class SquireAdapter(BasePlatformAdapter):
         await asyncio.to_thread(cleanup,self.scope)
         self._model_ready=await asyncio.to_thread(model_configured,self.scope)
         self._owner_provider=await asyncio.to_thread(resolved_owner_provider,self.scope) if self._model_ready else None
-        for event_id in self.store.recover():
-            deadline=self.store.event_expiry(event_id)
-            if not expired(deadline):self.store.enqueue({"conversation_id":self.scope.conversation_id,"response_key":"recovery:"+event_id,"text":"My last task was interrupted and may have taken an action. I have paused queued work so I don’t repeat it. Please ask the pilot operator to reconcile this task before continuing.","priority":"interactive","cause_event_id":event_id,"_expires_at":deadline})
+        self.store.recover()
         self.store.mark_runtime(self.scope.generation,True,self._model_ready,self._owner_provider)
         self._tasks=[asyncio.create_task(self._inbox_loop()),asyncio.create_task(self._outbox_loop()),asyncio.create_task(self._media_cleanup_loop())]
         if self.scope.kind=="dm":self._tasks.append(asyncio.create_task(self._approvals_loop()))
@@ -96,93 +98,158 @@ class SquireAdapter(BasePlatformAdapter):
         await asyncio.gather(*self._tasks,return_exceptions=True)
         # Executing turns remain running; next process marks them uncertain.
 
+    async def _persist(self,operation,*args,**kwargs):
+        while True:
+            try:return operation(*args,**kwargs)
+            except sqlite3.OperationalError:
+                log.warning("Squire durable storage unavailable during %s",operation.__name__)
+                await asyncio.sleep(1)
+
+    def _message_event(self,envelope):
+        payload=envelope["payload"]
+        source=self.build_source(chat_id=self.scope.conversation_id,chat_name="Private Squire" if self.scope.kind=="dm" else "Approved group",chat_type=self.scope.kind,user_id=envelope["sender_id"],message_id=envelope["provider_message_id"])
+        text=payload.get("text","")
+        if self.scope.kind=="group" and text.lstrip().lower().startswith("!squire "):text=text.lstrip()[8:]
+        event=MessageEvent(text=text,source=source,user_id=envelope["sender_id"],message_id=envelope["event_id"],reply_to_message_id=payload.get("reply_to"),timestamp=datetime.fromtimestamp(envelope["timestamp"],timezone.utc),metadata={"squire_event_id":envelope["event_id"],"squire_provider_message_id":envelope["provider_message_id"]},allow_gateway_control=self.scope.kind=="dm")
+        event.metadata["squire_expires_at"]=payload["expires_at"]
+        if envelope["event_id"].startswith("approval:"):event.metadata["squire_approval_id"]=envelope["event_id"][9:]
+        return event
+
     async def _inbox_loop(self):
         while self._running:
-            self.store.mark_runtime(self.scope.generation,True,self._model_ready,self._owner_provider)
+            await self._persist(self.store.mark_runtime,self.scope.generation,True,self._model_ready,self._owner_provider)
             if not self._message_handler or not self._model_ready:
                 await asyncio.sleep(1);continue
-            envelope=self.store.claim()
+            # Hermes releases its guard after the completion hook and cleanup.
+            # A new durable turn must never enter its in-memory busy queue.
+            if any(not self._session_task_is_stale(key) for key in self._active_sessions):
+                await asyncio.sleep(.25);continue
+            envelope=await self._persist(self.store.claim)
             if not envelope:await asyncio.sleep(.25);continue
-            if expired(envelope["payload"].get("expires_at",0)):
-                self.store.cancel(envelope["event_id"]);continue
+            try:
+                if expired(envelope["payload"].get("expires_at",0)):
+                    await self._persist(self.store.cancel,envelope["event_id"]);continue
+                event=self._message_event(envelope)
+            except Exception:
+                log.warning("Squire discarded an invalid stored event before gateway dispatch")
+                await self._persist(self.store.cancel,envelope["event_id"]);continue
             if envelope["event_id"].startswith("approval:"):
                 try:
                     authorized=await asyncio.to_thread(self.broker.request,"GET","/v1/approvals",timeout=3)
                     if envelope["event_id"][9:] not in {item["approval_id"] for item in authorized.get("approvals",[])}:
-                        self.store.cancel(envelope["event_id"]);continue
+                        await self._persist(self.store.cancel,envelope["event_id"]);continue
                 except Exception:
-                    self.store.defer(envelope["event_id"]);await asyncio.sleep(3);continue
+                    await self._persist(self.store.defer,envelope["event_id"]);await asyncio.sleep(3);continue
             payload=envelope["payload"]
-            source=self.build_source(chat_id=self.scope.conversation_id,chat_name="Private Squire" if self.scope.kind=="dm" else "Approved group",chat_type=self.scope.kind,user_id=envelope["sender_id"],message_id=envelope["provider_message_id"])
-            text=payload.get("text","")
-            if self.scope.kind=="group" and text.lstrip().lower().startswith("!squire "):text=text.lstrip()[8:]
-            event=MessageEvent(text=text,source=source,user_id=envelope["sender_id"],message_id=envelope["event_id"],reply_to_message_id=payload.get("reply_to"),timestamp=datetime.fromtimestamp(envelope["timestamp"],timezone.utc),metadata={"squire_event_id":envelope["event_id"],"squire_provider_message_id":envelope["provider_message_id"]},allow_gateway_control=self.scope.kind=="dm")
-            event.metadata["squire_expires_at"]=payload["expires_at"]
-            if envelope["event_id"].startswith("approval:"):event.metadata["squire_approval_id"]=envelope["event_id"][9:]
-            token=_current_event.set(event);self._completion=asyncio.Event()
+            token=_current_event.set(event);self._completion=(event.message_id,asyncio.Event())
             try:
                 if payload.get("media"):
                     from .media import attach
-                    from .client import BrokerError
                     try:
                         await asyncio.to_thread(attach,self.broker,self.scope,event,payload["media"])
                     except BrokerError as exc:
                         if exc.status in {429,500,502,503,504}:
-                            self.store.defer(envelope["event_id"]);await asyncio.sleep(3);continue
-                        await self.send(source.chat_id,"I couldn’t retrieve that attachment. Please resend it; the pilot accepts files up to 10 MB and retrieves them within 24 hours.")
-                        self.store.finish(envelope["event_id"],True);continue
+                            await self._persist(self.store.defer,envelope["event_id"]);await asyncio.sleep(3);continue
+                        await self.send(event.source.chat_id,"I couldn’t retrieve that attachment. Please resend it; the pilot accepts files up to 10 MB and retrieves them within 24 hours.")
+                        await self._persist(self.store.finish,envelope["event_id"],True);continue
+                if event.reply_to_message_id:
+                    try:
+                        context=await asyncio.to_thread(self.broker.request,"GET","/v1/reply-context/"+quote(event.message_id,safe=""),timeout=3)
+                    except BrokerError:
+                        context={}
+                    reply_text=context.get("text")
+                    if isinstance(reply_text,str) and reply_text:
+                        event.reply_to_text=reply_text
+                        event.reply_to_is_own_message=True
                 if expired(payload["expires_at"]):
-                    self.store.cancel(envelope["event_id"]);continue
+                    await self._persist(self.store.cancel,envelope["event_id"]);continue
+                if any(not self._session_task_is_stale(key) for key in self._active_sessions):
+                    await self._persist(self.store.defer,envelope["event_id"]);continue
                 await self.handle_message(event)
                 if not event._gateway_accepted:
-                    self.store.finish(envelope["event_id"],False)
+                    await self._persist(self.store.finish,envelope["event_id"],False,cancelled=True)
                 else:
                     await self._await_completion(event)
             except asyncio.CancelledError:raise
             except Exception:
-                self.store.finish(envelope["event_id"],False)
+                await self._persist(self.store.finish,envelope["event_id"],False)
             finally:
                 _current_event.reset(token);self._completion=None
 
     async def _await_completion(self,event):
         # Ordinary turns stay FIFO. Owner control replies must reach Hermes while
         # an action waits for approval/clarification, or both sides deadlock.
-        while not self._completion.is_set():
+        _,completion=self._completion
+        session_key=self._event_session_key(event)
+        from gateway.run import _float_env
+        timeout=_float_env("HERMES_AGENT_TIMEOUT",1800)
+        started=time.monotonic()
+        # Let Hermes' inactivity watchdog and error delivery run first.
+        notice_after=timeout+_STALL_NOTICE_GRACE_SECONDS
+        next_notice_check=started+notice_after
+        while not completion.is_set():
+            if session_key not in self._active_sessions or self._session_task_is_stale(session_key):
+                # The upstream hook is best effort. Once its task has exited,
+                # keep the ambiguous turn fenced and report the interruption.
+                await self._persist(self.store.finish,event.message_id,False)
+                return
+            current=time.monotonic()
+            if timeout>0 and current>=next_notice_check:
+                if self._idle_seconds(session_key,current-started)>=notice_after:
+                    await self._persist(self.store.notify_waiting,event.message_id)
+                next_notice_check=current+2
             if self.scope.kind=="dm":
                 clarify=False
                 try:
                     from tools.clarify_gateway import get_pending_for_session
-                    clarify=get_pending_for_session(self._event_session_key(event),include_choice_prompts=True) is not None
-                except ImportError:pass
+                    clarify=get_pending_for_session(session_key,include_choice_prompts=True) is not None
+                except Exception:pass
                 def is_control(envelope):
-                    text=envelope["payload"].get("text","").strip()
+                    text=envelope["payload"].get("text","")
+                    if not isinstance(text,str) or envelope["event_id"].startswith("approval:"):return False
+                    text=text.strip()
                     command=text.split(maxsplit=1)[0].lower() if text else ""
                     return command in {"/approve","/deny","/stop","/cancel"} or clarify
-                control=self.store.claim_control(is_control)
+                control=await self._persist(self.store.claim_control,is_control)
                 if control:
-                    if expired(control["payload"].get("expires_at",0)):
-                        self.store.cancel(control["event_id"]);continue
-                    source=self.build_source(chat_id=self.scope.conversation_id,chat_type="dm",user_id=control["sender_id"],message_id=control["provider_message_id"])
-                    reply=MessageEvent(text=control["payload"].get("text",""),source=source,message_id=control["event_id"],metadata={"squire_event_id":control["event_id"],"squire_provider_message_id":control["provider_message_id"]})
-                    reply.metadata["squire_expires_at"]=control["payload"]["expires_at"]
+                    try:
+                        if expired(control["payload"].get("expires_at",0)):
+                            await self._persist(self.store.cancel,control["event_id"]);continue
+                        reply=self._message_event(control)
+                    except Exception:
+                        await self._persist(self.store.cancel,control["event_id"]);continue
                     token=_current_event.set(reply)
                     try:
                         await self.handle_message(reply)
                         # The inline control path does not fire processing hooks.
-                        if not reply._gateway_accepted:self.store.finish(control["event_id"],True)
-                    except Exception:self.store.finish(control["event_id"],False)
+                        if not reply._gateway_accepted:await self._persist(self.store.finish,control["event_id"],True)
+                    except Exception:await self._persist(self.store.finish,control["event_id"],False)
                     finally:_current_event.reset(token)
-            try:await asyncio.wait_for(self._completion.wait(),timeout=.2)
+            try:await asyncio.wait_for(completion.wait(),timeout=.2)
             except asyncio.TimeoutError:pass
 
+    def _idle_seconds(self,session_key,elapsed):
+        # Notify only. A live task still owns the conversation and may have
+        # run tools, so a late reply remains valid and work is never replayed.
+        agents=getattr(self.gateway_runner,"_running_agents",None) or {}
+        agent=agents.get(session_key)
+        try:return float(agent.get_activity_summary()["seconds_since_activity"])
+        except Exception:return elapsed
+
     async def on_processing_complete(self,event,outcome):
-        self.store.finish(event.metadata.get("squire_event_id",event.message_id),outcome==ProcessingOutcome.SUCCESS)
-        if self._completion:self._completion.set()
+        event_id=event.metadata.get("squire_event_id",event.message_id)
+        cancelled=outcome==ProcessingOutcome.CANCELLED or event.metadata.get("squire_delivery_expired",False)
+        await self._persist(self.store.finish,event_id,outcome==ProcessingOutcome.SUCCESS,cancelled=cancelled)
+        if self._completion and self._completion[0]==event_id:self._completion[1].set()
 
     async def _outbox_loop(self):
         while self._running:
-            self.store.mark_runtime(self.scope.generation,True,self._model_ready,self._owner_provider)
-            await asyncio.to_thread(self.broker.flush,self.store)
+            try:
+                self.store.mark_runtime(self.scope.generation,True,self._model_ready,self._owner_provider)
+                await asyncio.to_thread(self.broker.flush,self.store)
+            except sqlite3.OperationalError:
+                log.warning("Squire durable storage unavailable during outbox flush")
+                await asyncio.sleep(1)
             await asyncio.sleep(.5)
 
     async def _media_cleanup_loop(self):
@@ -206,7 +273,9 @@ class SquireAdapter(BasePlatformAdapter):
         if not content and not _media:return SendResult(success=True,message_id="empty")
         event=_current_event.get();event_id=event.metadata.get("squire_event_id") if event else None
         deadline=event.metadata.get("squire_expires_at",0) if event else None
-        if expired(deadline):return SendResult(success=False,error="source message expired",error_kind="expired")
+        if expired(deadline):
+            if event:event.metadata["squire_delivery_expired"]=True
+            return SendResult(success=False,error="source message expired",error_kind="expired")
         if event_id:
             ordinal=self._send_counts.get(event_id,0);self._send_counts[event_id]=ordinal+1
             key="event:"+event_id+":"+str(ordinal)

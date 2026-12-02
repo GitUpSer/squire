@@ -17,6 +17,21 @@ def atomic(path,text):
         if os.path.exists(name):os.unlink(name)
 
 
+def needs_browser_endpoint(cfg, envpath):
+    from dotenv import dotenv_values
+
+    browser=cfg.get("browser")
+    browser=browser if isinstance(browser,dict) else {}
+    if str(browser.get("cdp_url") or "").strip() or str(browser.get("use_gateway")).strip().lower() in {"true","1","yes","on"}:
+        return False
+    provider=str(browser.get("cloud_provider") or "").strip().lower()
+    backend=str(browser.get("backend") or "").strip().lower()
+    if provider not in {"","camofox"} or (not provider and backend=="browser-use"):
+        return False
+    env=dotenv_values(envpath,interpolate=False)
+    return not any((env.get(key,os.environ.get(key)) or "").strip() for key in ("CAMOFOX_URL","BROWSER_CDP_URL"))
+
+
 def prepare():
     scope=RuntimeConfig.from_env();home=scope.home
     marker=home/".squire"/"runtime-profile.json"
@@ -63,12 +78,17 @@ def prepare():
     # model/tool credentials in private runtimes; groups receive only their key.
     envpath=home/".env"
     if envpath.exists():
+        # With no explicit provider, Hermes discovers Camofox via CAMOFOX_URL.
+        add_browser_endpoint=scope.kind=="dm" and needs_browser_endpoint(cfg,envpath)
         lines=[]
         for line in envpath.read_text().splitlines():
-            key=line.split("=",1)[0].strip().removeprefix("export ")
+            key=line.split("=",1)[0].strip().removeprefix("export ").strip()
+            if add_browser_endpoint and key=="CAMOFOX_URL":continue
             if key.startswith(("WHATSAPP_","TELEGRAM_","DISCORD_","SLACK_")) or key in {"INTERNAL_API_TOKEN","HERMES_MANAGED_DIR","HERMES_SAFE_MODE","PYTEST_CURRENT_TEST"}:continue
             if scope.kind=="group" and key not in {"ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","SQUIRE_TRIAL_EXPIRES_AT"}:continue
             lines.append(line)
+        if add_browser_endpoint:
+            lines.append("CAMOFOX_URL=http://127.0.0.1:9377")
         # Preserve existing tmpfs symlink: write through it rather than replacing.
         envpath.write_text("\n".join(lines)+"\n")
     atomic(marker,json.dumps({"version":1,"hermes_floor":"v2026.9.24","kind":scope.kind,"runtime_id":scope.runtime_id,"conversation_id":scope.conversation_id},sort_keys=True))
