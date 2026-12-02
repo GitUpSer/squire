@@ -8,10 +8,11 @@
   "native_inbound_mentions": false,
   "group_info_delegated": true,
   "receipt_changes_journal": false,
-  "pilot_build_version": "0.26.0-squire.4",
+  "pilot_build_version": "0.26.0-squire.5",
   "origin_patch_sha256": "e51a043ca961f3cf872309dc520546194fa562d5663fe134de6059c4f3a22db2",
   "group_info_patch_sha256": "1c4e44e1b56763a066b6acb9cf12318fd463cf631e580de2852f8d6387d95ee5",
   "read_receipt_patch_sha256": "f68328df38cfaa0e4a43d680de81b30c2c23a73a2f0a503cc0f8d9de98cbcf9b",
+  "outbound_expiry_patch_sha256": "22b8d0614cd12105065b26c118dfd167f03a6c0837db72fd977174e629e5e631",
   "durable_live_origin": true,
   "durable_message_expiry": true
 }

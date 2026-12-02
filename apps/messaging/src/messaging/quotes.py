@@ -24,9 +24,15 @@ def quoted_reply_text(db: Session, runtime: Runtime, event_id: str) -> str | Non
             or payload.get("origin") not in {"live", "replay"}
             or payload.get("timestamp", 0) < binding.activated_at):
         return None
-    if db.exec(select(InboxEvent.id).where(InboxEvent.binding_id == binding.id,
-            InboxEvent.provider_account_id == inbound.provider_account_id,
-            InboxEvent.provider_message_id == quote_id, InboxEvent.kind == "delete")).first():
+    mirrors = db.exec(select(InboxEvent.kind, InboxEvent.state, InboxEvent.expires_at).where(
+        InboxEvent.binding_id == binding.id, InboxEvent.provider_account_id == inbound.provider_account_id,
+        InboxEvent.provider_message_id == quote_id, InboxEvent.kind.in_(["message", "delete"]))).all()
+    if any(kind == "delete" or state in {"expired", "cancelled"} for kind, state, _ in mirrors):
+        return None
+    # A from-me mirror can carry a native disappearing-message deadline while
+    # the accepted Outbox still has time remaining on its delivery deadline.
+    native_deadline = min((deadline for _, _, deadline in mirrors if deadline is not None), default=float("inf"))
+    if native_deadline <= current:
         return None
 
     # Use only text already sent by this runtime to this binding. Apply the
@@ -40,6 +46,6 @@ def quoted_reply_text(db: Session, runtime: Runtime, event_id: str) -> str | Non
     if not original:
         return None
     text = open_sealed(original.payload_enc, "outbox:" + original.id).get("text")
-    if inbound.expires_at is not None and inbound.expires_at <= now():
-        return None
-    return text if isinstance(text, str) and text.strip() and original.expires_at > now() else None
+    deadline = min(native_deadline, original.expires_at,
+                   inbound.expires_at if inbound.expires_at is not None else float("inf"))
+    return text if isinstance(text, str) and text.strip() and deadline > now() else None
