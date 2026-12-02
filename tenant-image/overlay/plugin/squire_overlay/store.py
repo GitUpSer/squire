@@ -42,9 +42,9 @@ class Store:
     def db(self):
         db=sqlite3.connect(self.path,timeout=20)
         db.row_factory=sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
         try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
             yield db
             db.commit()
         except BaseException:
@@ -84,6 +84,7 @@ class Store:
 
     def recover(self):
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             rows=db.execute("SELECT event_id FROM inbox WHERE state='running'").fetchall()
             db.execute("UPDATE inbox SET state='uncertain',failure='process_interrupted' WHERE state='running'")
             db.execute("UPDATE tools SET state='uncertain' WHERE state='running'")
@@ -93,21 +94,70 @@ class Store:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             # One uncertain operation blocks later execution until explicit reconciliation.
-            if db.execute("SELECT 1 FROM inbox WHERE state IN ('running','uncertain') LIMIT 1").fetchone(): return None
+            if db.execute("SELECT 1 FROM inbox WHERE state='uncertain' LIMIT 1").fetchone():
+                self._queue_status_notice(db,"uncertain")
+                return None
+            if db.execute("SELECT 1 FROM inbox WHERE state='running' LIMIT 1").fetchone(): return None
             row=db.execute("SELECT event_id,payload FROM inbox WHERE state='pending' ORDER BY sequence LIMIT 1").fetchone()
             if not row:return None
+            event=self._decode_event(row)
+            if event is None:
+                db.execute("UPDATE inbox SET state='cancelled',finished=?,failure='invalid_stored_event' WHERE event_id=?",(time.time(),row[0]))
+                return None
             db.execute("UPDATE inbox SET state='running',started=? WHERE event_id=?",(time.time(),row[0]))
-            return json.loads(row[1])
+            return event
+
+    @staticmethod
+    def _decode_event(row):
+        try:event=json.loads(row["payload"])
+        except (ValueError,TypeError):return None
+        if not isinstance(event,dict) or event.get("event_id")!=row["event_id"] or not isinstance(event.get("payload"),dict):return None
+        return event
+
+    def notify_waiting(self,event_id):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='running'",(event_id,)).fetchone():
+                self._queue_status_notice(db,"running")
+
+    def _queue_status_notice(self,db,state):
+        # Use the latest unexpired customer message so an old blocker or a
+        # previously reported interruption cannot leave new arrivals silent.
+        rows=db.execute("""SELECT event_id,payload,state FROM inbox
+            WHERE state IN ('pending',?) AND event_id NOT LIKE 'approval:%'
+            ORDER BY state='pending' DESC,sequence DESC""",(state,))
+        for row in rows:
+            event=self._decode_event(row)
+            if event is None or not isinstance(event.get("conversation_id"),str):continue
+            deadline=event["payload"].get("expires_at",0)
+            if deadline is not None and type(deadline) is not int:continue
+            if expired(deadline):continue
+            if state=="running":
+                prefix="waiting:"
+                text="A task is taking longer than expected, so I’m holding any queued messages until it finishes."
+            else:
+                prefix="blocked:" if row["state"]=="pending" else "recovery:"
+                text="An earlier task may have taken an action before it was interrupted. I’ve paused queued work until the pilot operator can review that task."
+            event_id=row["event_id"]
+            key=prefix+event_id
+            if len(key)>200:key=prefix+hashlib.sha256(event_id.encode()).hexdigest()
+            payload={"conversation_id":event["conversation_id"],"response_key":key,
+                "text":text,
+                "priority":"interactive","cause_event_id":event_id,"_expires_at":deadline}
+            # The previous startup recovery path used the same key with different text.
+            db.execute("INSERT OR IGNORE INTO outbox(response_key,payload,created) VALUES(?,?,?)",
+                       (key,json.dumps(payload,sort_keys=True,separators=(",",":")),time.time()))
+            return
 
     def claim_control(self,predicate):
         """Owner control replies may resolve an approval while its turn is waiting."""
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             for row in db.execute("SELECT event_id,payload FROM inbox WHERE state='pending' ORDER BY sequence"):
-                payload=json.loads(row[1])
-                if predicate(payload):
+                event=self._decode_event(row)
+                if event is not None and predicate(event):
                     db.execute("UPDATE inbox SET state='running',started=? WHERE event_id=?",(time.time(),row[0]))
-                    return payload
+                    return event
         return None
 
     def cancel(self,event_id):
@@ -121,9 +171,13 @@ class Store:
     def defer(self,event_id):
         with self.db() as db:db.execute("UPDATE inbox SET state='pending',started=NULL WHERE event_id=? AND state='running'",(event_id,))
 
-    def finish(self,event_id,success):
+    def finish(self,event_id,success,*,cancelled=False):
         with self.db() as db:
-            db.execute("UPDATE inbox SET state=?,finished=?,failure=? WHERE event_id=? AND state='running'",("done" if success else "uncertain",time.time(),None if success else "execution_outcome_unknown",event_id))
+            db.execute("BEGIN IMMEDIATE")
+            state="done" if success else "uncertain"
+            if cancelled and not db.execute("SELECT 1 FROM tools WHERE event_id=? LIMIT 1",(event_id,)).fetchone():
+                state="cancelled"
+            db.execute("UPDATE inbox SET state=?,finished=?,failure=? WHERE event_id=? AND state='running'",(state,time.time(),"execution_outcome_unknown" if state=="uncertain" else None,event_id))
 
     def resolve(self,event_id):
         with self.db() as db:

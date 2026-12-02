@@ -110,6 +110,12 @@ def attachment(event_id: str, runtime: Runtime = Depends(authenticated_runtime),
     return fetch_media(db, runtime, event_id)
 
 
+@app.get("/v1/reply-context/{event_id}")
+def reply_context(event_id: str, runtime: Runtime = Depends(authenticated_runtime), db: Session = Depends(session, scope="function")):
+    from .quotes import quoted_reply_text
+    return {"text": quoted_reply_text(db, runtime, event_id)}
+
+
 @app.get("/readyz")
 def ready(db: Session = Depends(session, scope="function")):
     account = db.get(ProviderAccount, settings().provider_account_id)

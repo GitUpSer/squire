@@ -183,16 +183,29 @@ def test_real_group_tools_block_private_access(hermes,scope,monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_adapter_processing_completion_and_scoped_outbox(hermes,scope,monkeypatch):
+@pytest.mark.parametrize("reply_context",[None,"The second option is blue","broker unavailable"])
+async def test_real_adapter_processing_completion_and_scoped_outbox(hermes,scope,monkeypatch,reply_context):
     from squire_overlay.adapter import SquireAdapter
+    from squire_overlay.client import BrokerError
     from gateway.config import PlatformConfig
+    from gateway.run_inbound import GatewayInboundMixin
     adapter=SquireAdapter(PlatformConfig(extra={"group_sessions_per_user":False}))
     monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
-    monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
+    def request(method,path,**kwargs):
+        if path=="/v1/reply-context/one":
+            if reply_context=="broker unavailable":raise BrokerError(503)
+            return {"text":reply_context}
+        assert path=="/v1/approvals"
+        return {"approvals":[]}
+    monkeypatch.setattr(adapter.broker,"request",request)
     seen=[]
-    async def handler(message):seen.append(message.text);return "A real adapter reply"
+    async def handler(message):
+        prompt=GatewayInboundMixin._prepend_inbound_reply_context(message,message.source,message.text)
+        seen.append((message.reply_to_message_id,prompt))
+        return "A real adapter reply"
     adapter.set_message_handler(handler)
-    adapter.store.accept([event(scope)],scope)
+    incoming=event(scope);incoming["payload"]["reply_to"]="agent-answer"
+    adapter.store.accept([incoming],scope)
     await adapter.connect()
     for _ in range(100):
         with adapter.store.db() as db:state=db.execute("SELECT state FROM inbox").fetchone()[0]
@@ -200,7 +213,9 @@ async def test_real_adapter_processing_completion_and_scoped_outbox(hermes,scope
         await asyncio.sleep(.05)
     await adapter.disconnect()
     assert state=="done"
-    assert seen==["Hello"]
+    expected_text=None if reply_context=="broker unavailable" else reply_context
+    expected_prompt=f'[Replying to your previous message: "{expected_text}"]\n\nHello' if expected_text else "Hello"
+    assert seen==[("agent-answer",expected_prompt)]
     payload=json.loads(adapter.store.outbox()["payload"])
     assert payload["conversation_id"]==scope.conversation_id
     assert payload["cause_event_id"]=="one"
@@ -264,3 +279,158 @@ def test_malformed_timestamp_cannot_poison_ordered_runtime(scope,timestamp):
     payload=event(scope);payload["timestamp"]=timestamp
     with pytest.raises(ScopeError):Store(scope.database).accept([payload],scope)
     assert Store(scope.database).claim() is None
+
+
+@pytest.mark.parametrize("original_notice",["expired","accepted"])
+def test_new_arrivals_get_durable_notice_during_existing_pause(scope,monkeypatch,original_notice):
+    monkeypatch.setattr("squire_overlay.store.time.time",lambda:1000)
+    store=Store(scope.database)
+    original=event(scope)
+    if original_notice=="expired":original["payload"]["expires_at"]=999
+    store.accept([original],scope)
+    store.claim()
+    store.finish("one",False)
+    if original_notice=="accepted":
+        assert store.claim() is None
+        assert store.outbox()["response_key"]=="recovery:one"
+        store.outbox_result("recovery:one",operation_id="already-accepted")
+    store=Store(scope.database)
+    store.recover()
+    store.accept([event(scope,"two"),event(scope,"three")],scope)
+    assert store.claim() is None
+    notice=json.loads(store.outbox()["payload"])
+    assert notice["response_key"]=="blocked:three"
+    assert notice["cause_event_id"]=="three" and notice["_expires_at"] is None
+    store.outbox_result(notice["response_key"],operation_id="notice-accepted")
+    assert store.claim() is None and store.outbox() is None
+    assert store.resolve("one")
+    assert store.claim()["event_id"]=="two"
+
+
+@pytest.mark.asyncio
+async def test_missing_completion_hook_notifies_and_keeps_turn_fenced(hermes,scope,monkeypatch):
+    from gateway.config import PlatformConfig
+    from squire_overlay.adapter import SquireAdapter
+    adapter=SquireAdapter(PlatformConfig())
+    seen=[]
+
+    async def handler(message):
+        seen.append(message.message_id)
+
+    async def missing_hook(*args):
+        pass
+
+    adapter.set_message_handler(handler)
+    monkeypatch.setattr(adapter,"on_processing_complete",missing_hook)
+    monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
+    monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
+    adapter.store.accept([event(scope),event(scope,"two")],scope)
+    await adapter.connect()
+    try:
+        async with asyncio.timeout(5):
+            while not adapter.store.outbox():await asyncio.sleep(.025)
+        assert adapter.store.outbox()["response_key"]=="blocked:two"
+        assert seen==["one"]
+        assert adapter.store.resolve("one")
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_completion_does_not_release_active_waiter(hermes,scope):
+    from gateway.config import PlatformConfig
+    from gateway.platforms.event import MessageEvent,ProcessingOutcome
+    from squire_overlay.adapter import SquireAdapter
+    adapter=SquireAdapter(PlatformConfig())
+    adapter.store.accept([event(scope)],scope)
+    adapter.store.claim()
+    finished=asyncio.Event()
+    adapter._completion=("one",finished)
+    source=adapter.build_source(chat_id=scope.conversation_id,chat_type="dm")
+    await adapter.on_processing_complete(MessageEvent(text="",source=source,message_id="old"),ProcessingOutcome.SUCCESS)
+    assert not finished.is_set()
+    await adapter.on_processing_complete(MessageEvent(text="",source=source,message_id="one"),ProcessingOutcome.SUCCESS)
+    assert finished.is_set()
+
+
+@pytest.mark.parametrize("used_tool",[True,False])
+def test_cancelled_turn_only_pauses_if_tool_outcome_needs_review(scope,used_tool):
+    store=Store(scope.database)
+    store.accept([event(scope),event(scope,"two")],scope)
+    store.claim()
+    if used_tool:assert store.tool_start("example",{},"call")
+    store.finish("one",False,cancelled=True)
+    next_turn=store.claim()
+    if used_tool:
+        assert next_turn is None
+        assert store.outbox()["response_key"]=="blocked:two"
+    else:
+        assert next_turn["event_id"]=="two"
+        assert store.outbox() is None
+
+
+@pytest.mark.asyncio
+async def test_live_stall_notifies_queued_customer_without_releasing_turn(hermes,scope,monkeypatch):
+    from gateway.config import PlatformConfig
+    from squire_overlay.adapter import SquireAdapter
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT","0.05")
+    monkeypatch.setattr("squire_overlay.adapter._STALL_NOTICE_GRACE_SECONDS",0)
+    adapter=SquireAdapter(PlatformConfig())
+    release=asyncio.Event()
+    seen=[]
+
+    async def handler(message):
+        seen.append(message.message_id)
+        if message.message_id=="one":await release.wait()
+        return "A reply"
+
+    adapter.set_message_handler(handler)
+    monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
+    monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
+    adapter.store.accept([event(scope),event(scope,"two")],scope)
+    await adapter.connect()
+    try:
+        async with asyncio.timeout(5):
+            while not adapter.store.outbox():await asyncio.sleep(.025)
+        notice=json.loads(adapter.store.outbox()["payload"])
+        assert notice["response_key"]=="waiting:two" and notice["cause_event_id"]=="two"
+        assert not adapter.store.resolve("one") and seen==["one"]
+        release.set()
+        async with asyncio.timeout(5):
+            while True:
+                with adapter.store.db() as db:
+                    states=[row[0] for row in db.execute("SELECT state FROM inbox ORDER BY sequence")]
+                if states==["done","done"]:break
+                await asyncio.sleep(.025)
+        assert seen==["one","two"]
+    finally:
+        release.set()
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_invalid_legacy_event_does_not_stop_inbox_lane(hermes,scope,monkeypatch):
+    from gateway.config import PlatformConfig
+    from squire_overlay.adapter import SquireAdapter
+    adapter=SquireAdapter(PlatformConfig())
+    seen=[]
+
+    async def handler(message):
+        seen.append(message.message_id)
+        return "A reply"
+
+    adapter.set_message_handler(handler)
+    monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
+    monkeypatch.setattr(adapter.broker,"request",lambda *args,**kwargs:{"approvals":[]})
+    original=event(scope)
+    adapter.store.accept([original,event(scope,"two")],scope)
+    with adapter.store.db() as db:
+        db.execute("UPDATE inbox SET payload=? WHERE event_id='one'",(json.dumps({**original,"timestamp":"invalid"}),))
+    await adapter.connect()
+    try:
+        async with asyncio.timeout(5):
+            while not adapter.store.outbox():await asyncio.sleep(.025)
+        assert seen==["two"]
+        assert adapter.store.outbox()["response_key"]=="event:two:0"
+    finally:
+        await adapter.disconnect()

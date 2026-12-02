@@ -17,8 +17,10 @@ Each private runtime has its own supervised server at **127.0.0.1:9377**.
 Group runtimes exit before reading any browser state or starting a process.
 The source service's blanket `pkill`/X-display deletion is not copied. The server's
 public-listener default is replaced by a source-checked loopback bind. Crash
-reporting/Sentry and the external VNC viewer are disabled; no public port/tunnel
-is created. Existing Hermes backend selection is preserved, not forcibly switched.
+reporting/Sentry and the external VNC viewer are disabled. Private pilot startup
+sets `CAMOFOX_URL=http://127.0.0.1:9377` for Hermes when no browser backend
+is explicitly selected, or when Camofox is selected without an endpoint.
+Explicit browser backends, endpoints, and profile identities are preserved.
 
 Browser profile cookies, localStorage, cookie imports, checkpoints and private
 files live only in an owner-only tmpfs directory. Every five seconds and at orderly
