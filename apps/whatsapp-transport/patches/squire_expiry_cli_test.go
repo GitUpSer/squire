@@ -47,8 +47,10 @@ func TestSquireAcceptedOutboundHistoryRecordsWireExpiry(t *testing.T) {
 		name     string
 		duration string
 		media    bool
+		quote    bool
 	}{
 		{name: "ordinary text"},
+		{name: "ordinary reply to disappearing text", quote: true},
 		{name: "disappearing text", duration: "90s"},
 		{name: "ordinary file", media: true},
 	} {
@@ -62,12 +64,27 @@ func TestSquireAcceptedOutboundHistoryRecordsWireExpiry(t *testing.T) {
 			sender := &recordingTextSender{linkedJID: "15550000009@s.whatsapp.net"}
 			transport := &quotingUploadWA{historyTextWA: &historyTextWA{sender: sender}}
 			a := &fakeSendFileApp{wa: transport, db: db}
+			replyTo := ""
+			if tc.quote {
+				replyTo = "original"
+				at := time.Now()
+				deadline := at.Unix() + 60
+				if err := db.UpsertChat(to.String(), "dm", "Fixture", at); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpsertMessage(store.UpsertMessageParams{
+					ChatJID: to.String(), MsgID: replyTo, SenderJID: to.String(), Timestamp: at, Text: "Fixture",
+					SquireExpiryKnown: true, SquireExpiresAt: &deadline,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var id types.MessageID
 			if tc.media {
 				id, err = sendAttachmentReply(t, "file", a, to, "", "")
 			} else {
 				var warning error
-				id, warning, err = sendTextWithHistory(context.Background(), a, nil, to, "fixture", "", "", nil, nil,
+				id, warning, err = sendTextWithHistory(context.Background(), a, nil, to, "fixture", replyTo, "", nil, nil,
 					textEphemeralOptions{Duration: tc.duration}, textSendOptions{})
 				if warning != nil {
 					t.Fatal(warning)
@@ -88,9 +105,10 @@ func TestSquireAcceptedOutboundHistoryRecordsWireExpiry(t *testing.T) {
 			if err != nil || known != 1 {
 				t.Fatalf("sent message must have known expiry: known=%d, err=%v", known, err)
 			}
+			native := sender.protoMsg.GetExtendedTextMessage().GetContextInfo()
 			if tc.duration == "" {
-				if expiresAt.Valid {
-					t.Fatal("ordinary outbound message gained an expiry")
+				if expiresAt.Valid || native.GetExpiration() != 0 || native.GetStanzaID() != replyTo {
+					t.Fatal("ordinary outbound message changed its quote or gained an expiry")
 				}
 				return
 			}
@@ -98,7 +116,7 @@ func TestSquireAcceptedOutboundHistoryRecordsWireExpiry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			expiration := sender.protoMsg.GetExtendedTextMessage().GetContextInfo().GetExpiration()
+			expiration := native.GetExpiration()
 			if expiration != 90 || !expiresAt.Valid || expiresAt.Int64 != stored.Timestamp.Unix()+int64(expiration) {
 				t.Fatalf("stored expiry %v must match the applied %d-second wire timer", expiresAt, expiration)
 			}
