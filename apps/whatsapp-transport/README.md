@@ -3,9 +3,10 @@
 Private single-account broker pinned to wacli `v0.26.0` commit
 `535a8b969cc83c3aad57f66be77e8fd4a7fcaaa3`, plus
 `patches/0001-durable-message-origin.patch`,
-`patches/0002-delegate-live-group-info.patch` and
-`patches/0003-delegate-exact-read-receipts.patch`. Production identifies itself as
-`0.26.0-squire.4`. Original release archive and patch checksums are
+`patches/0002-delegate-live-group-info.patch`,
+`patches/0003-delegate-exact-read-receipts.patch` and
+`patches/0004-record-outbound-wire-expiry.patch`. Production identifies itself as
+`0.26.0-squire.5`. Original release archive and patch checksums are
 recorded in `wacli-release.json`. `scripts/install_wacli.py` installs the
 original verified binary for offline contract testing, not production.
 

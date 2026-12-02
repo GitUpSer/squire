@@ -1,0 +1,60 @@
+diff --git a/cmd/wacli/send.go b/cmd/wacli/send.go
+--- a/cmd/wacli/send.go
++++ b/cmd/wacli/send.go
+@@ -220,2 +220,17 @@
+ 
++// The outbound send paths supply the context they put on the wire, so a
++// missing expiration proves an ordinary send. This is independent of Squire's
++// transport deadline, which limits dispatch but says nothing about WhatsApp TTL.
++func squireOutboundExpiry(ctx *waProto.ContextInfo, sentAt time.Time) (bool, *int64) {
++	expiration := ctx.GetExpiration()
++	if expiration == 0 {
++		return true, nil
++	}
++	deadline := sentAt.Unix() + int64(expiration)
++	if sentAt.Unix() <= 0 || deadline > 253402300799 {
++		return false, nil
++	}
++	return true, &deadline
++}
++
+ func persistOutboundTextWith(ctx context.Context, db *store.DB, resolver outboundTextResolver, chat types.JID, msgID, text string, now time.Time, contexts ...*waProto.ContextInfo) error {
+@@ -231,2 +246,3 @@
+ 	}
++	known, expiresAt := squireOutboundExpiry(quote, now)
+ 	if err := db.UpsertMessage(store.UpsertMessageParams{
+@@ -243,2 +259,5 @@
+ 		QuotedSenderJID: canonicalOutboundQuoteSender(ctx, resolver, quote.GetParticipant()),
++
++		SquireExpiryKnown: known,
++		SquireExpiresAt:   expiresAt,
+ 	}); err != nil {
+diff --git a/cmd/wacli/send_text_history.go b/cmd/wacli/send_text_history.go
+--- a/cmd/wacli/send_text_history.go
++++ b/cmd/wacli/send_text_history.go
+@@ -16,2 +16,3 @@
+ 	var replyContext *waProto.ContextInfo
++	var sentAt time.Time
+ 	options.replyContext = &replyContext
+@@ -19,2 +20,3 @@
+ 		replyContext = nil
++		sentAt = time.Now().UTC()
+ 		return sendTextMessage(ctx, a, to, text, replyTo, replyToSender, preview, mentions, ephemeral, options)
+@@ -24,3 +26,3 @@
+ 	}
+-	storeErr := persistOutboundTextWith(ctx, a.DB(), a.WA(), to, string(id), text, time.Now().UTC(), replyContext)
++	storeErr := persistOutboundTextWith(ctx, a.DB(), a.WA(), to, string(id), text, sentAt, replyContext)
+ 	return id, storeErr, nil
+diff --git a/cmd/wacli/send_file.go b/cmd/wacli/send_file.go
+--- a/cmd/wacli/send_file.go
++++ b/cmd/wacli/send_file.go
+@@ -221,2 +221,3 @@
+ 		}
++		known, expiresAt := squireOutboundExpiry(replyContext, now)
+ 		if err := a.DB().UpsertMessage(store.UpsertMessageParams{
+@@ -241,2 +242,5 @@
+ 			FileLength:      up.FileLength,
++
++			SquireExpiryKnown: known,
++			SquireExpiresAt:   expiresAt,
+ 		}); err != nil {
