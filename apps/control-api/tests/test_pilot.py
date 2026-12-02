@@ -121,6 +121,27 @@ def test_messaging_and_runtime_principals_are_distinct(pilot):
     assert pilot.get("/internal/fleet").status_code==401
 
 
+def test_heartbeat_queue_report_is_bounded_and_runtime_scoped(pilot,caplog):
+    with Session(get_engine()) as session: runtime_state(session)
+    url="/v1/runtime/tenant-a/heartbeat"
+    body={"ready":True,"model_ready":True}
+    queue={"X-Squire-Pilot-Queue":"1,2"}
+    assert pilot.post(url,json=body,headers=queue).status_code==401
+    pilot.headers["authorization"]="Bearer "+runtime_token("tenant-a","control")
+    assert pilot.post(url,json={**body,"deployment_generation":1},headers=queue).status_code==409
+    assert pilot.post(url,json=body,headers={"X-Squire-Pilot-Queue":"201,0"}).status_code==200
+    assert pilot.post(url,json=body,headers={"X-Squire-Pilot-Queue":"private text"}).status_code==200
+    assert pilot.post(url,json=body).status_code==200
+    assert "pilot inbox" not in caplog.text
+
+    assert pilot.post(url,json=body,headers=queue).json()=={"accepted":True}
+    assert pilot.post(url,json=body,headers={"X-Squire-Pilot-Queue":"0,0"}).json()=={"accepted":True}
+    assert "pilot inbox degraded runtime_id=tenant-a generation=0 blocked=1 stalled=2" in caplog.text
+    assert "pilot inbox clear runtime_id=tenant-a generation=0 blocked=0 stalled=0" in caplog.text
+    with Session(get_engine()) as session:
+        assert session.get(PilotRuntime,"tenant-a").ready
+
+
 def test_turns_share_quota_across_groups_and_retry_idempotently(pilot,monkeypatch):
     monkeypatch.setenv("PILOT_DAILY_TURN_LIMIT","2");get_settings.cache_clear()
     with Session(get_engine()) as session:

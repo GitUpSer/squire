@@ -1,0 +1,133 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4438,3 +4438,6 @@
+     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
+         """Background task that actually processes the message."""
++        # Squire persists bounded completion reasons; exception details may be private.
++        event._gateway_completion_reason = "gateway_handler_failed"
++        event._gateway_reply_delivered = False
+         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
+@@ -4445,4 +4448,5 @@
+                 delivery_attempted = True
+                 delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
++                event._gateway_reply_delivered = delivery_succeeded
+         # Reuse the interrupt event handle_message() installed; new Event only if removed externally.
+         interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
+@@ -4451,7 +4455,11 @@
+         typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
+         try:
++            allow_dispatch = getattr(self, "allow_durable_dispatch", None)
++            if allow_dispatch is not None and not await allow_dispatch(event, background=True):
++                return
+             await self._run_processing_hook("on_processing_start", event)
+             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
+             response = await self._message_handler(event)
++            event._gateway_completion_reason = "gateway_delivery_failed"
+             # A muted diagnostic wake ran for the session; its reply is not presented. The
+             # policy read binds the routed profile; delivery itself stays in the launch scope.
+@@ -4518,4 +4526,6 @@
+                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
+                 event=event) or "")
++            if processing_ok:
++                event._gateway_completion_reason = None
+             await self._run_processing_hook(
+                 "on_processing_complete", event,
+@@ -4532,4 +4542,5 @@
+                 return  # Drain task owns the session now.
+         except asyncio.CancelledError:
++            event._gateway_completion_reason = "gateway_cancelled"
+             expected = asyncio.current_task() in self._expected_cancelled_tasks
+             await self._run_processing_hook(
+@@ -4538,6 +4549,11 @@
+             raise
+         except BaseException as e:
++            if not isinstance(e, Exception):
++                event._gateway_completion_reason = "gateway_completion_missing"
+             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
+-            logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
++            if self.platform.value == "squire":
++                logger.error("[%s] Gateway turn failed: %s", self.name, event._gateway_completion_reason)
++            else:
++                logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
+             _thread_metadata = (await self._notify_turn_error(event, e)) or _thread_metadata
+             # SystemExit/KeyboardInterrupt propagate; other BaseExceptions are contained.
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -3544,11 +3544,14 @@
+         _iter_n = _activity.get("api_call_count", 0)
+         _iter_max = _activity.get("max_iterations", 0)
+-        # Operator-facing log keeps the raw resolved value; only the user-facing lines hide the sentinel.
+-        logger.error(
+-            "Agent idle for %.0fs (timeout %.0fs) in session %s "
+-            "| last_activity=%s | iteration=%s/%s | tool=%s",
+-            _secs_ago, worker.agent_timeout, session_key, _last_desc, _iter_n, _iter_max,
+-            _cur_tool or "none",
+-        )
++        notice = getattr(self._delivery_adapter_for(turn_ctx.source), "uncertain_turn_notice", None)
++        if notice:
++            logger.warning("Squire gateway worker timed out: executor outcome unconfirmed")
++        else:
++            logger.error(
++                "Agent idle for %.0fs (timeout %.0fs) in session %s "
++                "| last_activity=%s | iteration=%s/%s | tool=%s",
++                _secs_ago, worker.agent_timeout, session_key, _last_desc, _iter_n, _iter_max,
++                _cur_tool or "none",
++            )
+         if _timed_out_agent:
+             request_hard_interrupt(_timed_out_agent, _INTERRUPT_REASON_TIMEOUT, tool_reason=_INTERRUPT_TOOL_REASON_TIMEOUT)
+@@ -3574,5 +3577,5 @@
+         )
+         return {
+-            "final_response": "\n".join(_diag_lines),
++            "final_response": notice or "\n".join(_diag_lines),
+             "messages": result_holder[0].get("messages", []) if result_holder[0] else [],
+             "api_calls": _iter_n,
+@@ -3590,4 +3593,8 @@
+         so the backup interrupt check runs if monitor_for_interrupt() silently died."""
+         from gateway.run import _abandon_timed_out_gateway_turn
++        adapter = self._delivery_adapter_for(turn_ctx.source)
++        record_outcome = getattr(adapter, "record_worker_outcome", None)
++        if record_outcome is not None:
++            record_outcome(turn_ctx.inbound_message_id, "running")
+         agent_holder = turn_ctx.agent_holder
+         _warning_fired = False
+@@ -3597,5 +3604,14 @@
+                 # Prefer the real result even if the watchdog fired in the same window (the run already
+                 # persisted its reply).
+-                return worker.executor_task.result()
++                if record_outcome is None or worker.executor_task.cancelled():
++                    return worker.executor_task.result()
++                try:
++                    result = worker.executor_task.result()
++                except Exception:
++                    record_outcome(turn_ctx.inbound_message_id, "failed")
++                    raise
++                failed = isinstance(result, dict) and result.get("failed") is True
++                record_outcome(turn_ctx.inbound_message_id, "failed" if failed else "finished")
++                return result
+             if worker.agent_timeout is not None:
+                 if worker.timeout_fired.is_set():
+@@ -3613,3 +3629,5 @@
+                     break
+             await self._run_agent_backup_interrupt_check(turn_ctx, _interrupt_detected, interrupt_monitor)
++        if record_outcome is not None:
++            record_outcome(turn_ctx.inbound_message_id, "abandoned")
+         return self._run_agent_timeout_result(worker, turn_ctx)
+@@ -3668,8 +3686,15 @@
+         pending = None
+         if result and adapter and session_key:
++            owns_durable_event = getattr(adapter, "owns_durable_event", None)
++            if owns_durable_event is not None and owns_durable_event(adapter._pending_messages.get(session_key)):
++                # Base drains this event through its separately bound background task.
++                return None, None
+             pending_event = _dequeue_pending_event(adapter, session_key)
+             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
+             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
+             pending_event = self._promote_queued_event(session_key, adapter, pending_event)
++            if owns_durable_event is not None and owns_durable_event(pending_event):
++                adapter._pending_messages[session_key] = pending_event
++                return None, None
+             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
+                 interrupt_message = result.get("interrupt_message")

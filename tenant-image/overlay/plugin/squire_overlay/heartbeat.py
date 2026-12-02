@@ -1,5 +1,6 @@
 """Minimal pilot readiness: same storage/adapter boundary the broker relies on."""
 import json
+import os
 import signal
 import threading
 import time
@@ -7,6 +8,9 @@ import urllib.error
 import urllib.request
 from .config import RuntimeConfig
 from .store import Store
+
+QUEUE_HEADER="X-Squire-Pilot-Queue"
+MAX_QUEUE_COUNT=200
 
 
 def reconcile_provider(scope,status):
@@ -22,23 +26,31 @@ def reconcile_provider(scope,status):
 
 def run(once=False):
     scope=RuntimeConfig.from_env();store=Store(scope.database);stop=threading.Event()
-    def emit():
-        status=store.status(scope.generation)
+    def emit(status,queue=None):
         payload={key:status[key] for key in ("ready","model_ready","deployment_generation")}
-        request=urllib.request.Request(scope.control_url+"/v1/runtime/"+scope.runtime_id+"/heartbeat",method="POST",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+scope.control_token,"Content-Type":"application/json"})
+        headers={"Authorization":"Bearer "+scope.control_token,"Content-Type":"application/json"}
+        if queue is not None:
+            headers[QUEUE_HEADER]=f"{queue[0]},{queue[1]}"
+        request=urllib.request.Request(scope.control_url+"/v1/runtime/"+scope.runtime_id+"/heartbeat",method="POST",data=json.dumps(payload).encode(),headers=headers)
         try:
-            with urllib.request.urlopen(request,timeout=15) as response:ok=200<=response.status<300
-        except (OSError,urllib.error.URLError):ok=False
-        return (ok and reconcile_provider(scope,status)),payload
-    if once:return 0 if emit()[0] else 1
+            with urllib.request.urlopen(request,timeout=15) as response:return 200<=response.status<300
+        except (OSError,urllib.error.URLError):return False
+    if once:
+        status=store.status(scope.generation)
+        return 0 if emit(status) and reconcile_provider(scope,status) else 1
     signal.signal(signal.SIGTERM,lambda *_:stop.set());signal.signal(signal.SIGINT,lambda *_:stop.set())
-    previous=None;last_sent=0
-    import os
+    previous=None;previous_queue=None;last_sent=0;last_queue_sent=0
     interval=max(30,int(os.environ.get("SQUIRE_HEARTBEAT_INTERVAL","1800")))
     while not stop.wait(2):
         status=store.status(scope.generation)
         snapshot=(status["ready"],status["model_ready"])
-        if snapshot!=previous or time.monotonic()-last_sent>=interval:
-            ok,payload=emit()
-            if ok:previous=snapshot;last_sent=time.monotonic()
+        queue=(min(status["uncertain"],MAX_QUEUE_COUNT),min(status["stalled"],MAX_QUEUE_COUNT))
+        # A header keeps the readiness body compatible with earlier control APIs.
+        now=time.monotonic()
+        report_queue=queue!=previous_queue or any(queue) and now-last_queue_sent>=interval
+        if snapshot!=previous or report_queue or now-last_sent>=interval:
+            if emit(status,queue if report_queue else None):
+                previous_queue=queue
+                if report_queue:last_queue_sent=time.monotonic()
+                if reconcile_provider(scope,status):previous=snapshot;last_sent=time.monotonic()
     return 0

@@ -21,3 +21,6 @@ squire-006-identity-ttl-env	plugins/platforms/telegram/adapter.py	SQUIRE_TELEGRA
 squire-006-identity-skip	plugins/platforms/telegram/adapter.py	Telegram identity refresh disabled	required
 squire-007-cron-delivery	cron/scheduler_delivery.py	SQUIRE_DURABLE_CRON_DELIVERY	required
 squire-008-single-gateway-owner	hermes_cli/container_boot.py	SQUIRE_SINGLE_GATEWAY_OWNER	required
+squire-turn-worker-outcome	gateway/run_turn.py	record_worker_outcome	required
+squire-009-turn-completion-reason	gateway/platforms/base.py	event._gateway_completion_reason	required
+squire-009-durable-dispatch-gate	gateway/platforms/base.py	allow_dispatch(event, background=True)	required

@@ -14,9 +14,8 @@
 #     it means the image is wrong and must not be published.
 #
 # Ordering: patches are applied in lexical filename order, so the NNN- prefix
-# is the sequence. Keep the file-disjoint rule from the update plan §Phase 8 —
-# one patch per target file — so a patch that stops applying can be regenerated
-# without untangling it from its neighbours.
+# is the sequence. Keep hunks disjoint when two patches target the same file
+# so a patch that stops applying can be regenerated independently.
 #
 # Usage: apply-patches.sh [INSTALL_DIR]     (default /opt/hermes)
 

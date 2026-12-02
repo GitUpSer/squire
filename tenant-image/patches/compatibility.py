@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, patch
 PATCHES=Path(__file__).resolve().parent
 FILES=("gateway/run.py","gateway/run_turn.py","gateway/run_shutdown.py",
        "plugins/platforms/telegram/adapter.py","agent/anthropic_adapter.py","utils.py",
-       "cron/scheduler_delivery.py","hermes_cli/container_boot.py")
+       "cron/scheduler_delivery.py","hermes_cli/container_boot.py","gateway/platforms/base.py")
 
 
 def tree(root,file):return ast.parse((root/file).read_text())
@@ -164,10 +164,64 @@ def single_gateway_owner_gate(root):
         assert fn()==0 and calls==["argv"]
 
 
+def turn_worker_gate(root):
+    run=types.ModuleType("gateway.run")
+    run._abandon_timed_out_gateway_turn=None
+    run._INTERRUPT_REASON_TIMEOUT=run._INTERRUPT_TOOL_REASON_TIMEOUT=""
+    run.request_hard_interrupt=None
+    run._build_media_placeholder=None
+    run._is_control_interrupt_message=None
+    def unexpected_dequeue(*args):
+        raise AssertionError("durable follow-up must stay queued for base dispatch")
+    run._dequeue_pending_event=unexpected_dequeue
+    async def exercise():
+        records=[]
+        adapter=types.SimpleNamespace(record_worker_outcome=lambda *args: records.append(args))
+        runner=types.SimpleNamespace(_delivery_adapter_for=lambda source: adapter,
+                                     _run_agent_timeout_result=lambda worker,turn: {"failed":True})
+        turn=types.SimpleNamespace(source=None,agent_holder=[None],inbound_message_id="fixture")
+        future=asyncio.get_running_loop().create_future()
+        worker=types.SimpleNamespace(executor_task=future,agent_timeout=1,
+                                     timeout_fired=types.SimpleNamespace(is_set=lambda: True))
+        wait=AsyncMock(return_value=({future},set()))
+        fn=function(root,"gateway/run_turn.py","_run_agent_await_turn_worker",
+                    {"asyncio":types.SimpleNamespace(wait=wait)})
+        future.set_result({"failed":True})
+        with patch.dict(sys.modules,{"gateway.run":run}):
+            assert await fn(runner,worker,turn,None,None)=={"failed":True}
+            assert records==[("fixture","running"),("fixture","failed")]
+            records.clear()
+            worker.executor_task=asyncio.get_running_loop().create_future()
+            wait.return_value=(set(),{worker.executor_task})
+            assert await fn(runner,worker,turn,None,None)=={"failed":True}
+            assert records==[("fixture","running"),("fixture","abandoned")]
+            assert not worker.executor_task.done()
+            worker.executor_task.cancel()
+            adapter.uncertain_turn_notice="Unconfirmed. Review the turn."
+            turn.session_key="fixture"
+            turn.result_holder=[None]
+            turn.tools_holder=[None]
+            runner._agent_activity_summary=lambda agent: {"last_activity_desc":"private detail"}
+            timeout=function(root,"gateway/run_turn.py","_run_agent_timeout_result",
+                             {"format_iteration_progress":lambda *args:"", "logger":logging.getLogger("compatibility")})
+            assert timeout(runner,worker,turn)["final_response"]==adapter.uncertain_turn_notice
+            adapter._pending_messages={"fixture":turn}
+            adapter.owns_durable_event=lambda pending: pending is turn
+            drain=function(root,"gateway/run_turn.py","_run_agent_drain_pending",{})
+            assert await drain(runner,{"failed":False},adapter,None,"fixture")== (None,None)
+            assert adapter._pending_messages=={"fixture":turn}
+            adapter._pending_messages.clear()
+            run._dequeue_pending_event=lambda *args: None
+            runner._promote_queued_event=lambda *args: turn
+            assert await drain(runner,{"failed":False},adapter,None,"fixture")== (None,None)
+            assert adapter._pending_messages=={"fixture":turn}
+    asyncio.run(exercise())
+
+
 def check(root):
     subprocess.run(["bash",str(PATCHES/"verify-markers.sh"),str(root)],check=True)
     for file in FILES:compile((root/file).read_text(),str(root/file),"exec")
-    for fn in (status_gate,shutdown_gate,concierge_gate,telegram_gate,upstream_oauth_gate,single_gateway_owner_gate):
+    for fn in (status_gate,shutdown_gate,concierge_gate,telegram_gate,upstream_oauth_gate,single_gateway_owner_gate,turn_worker_gate):
         fn(root);print("PASS actual pinned-source "+fn.__name__)
 
 
