@@ -21,11 +21,14 @@ const state=()=>api(fixture,'/fixture/status');
 const inject=data=>api(fixture,'/fixture/inbound',data);
 async function me(page){return page.evaluate(async()=>{const r=await fetch('/api/v1/me',{signal:AbortSignal.timeout(15000)});return r.json();});}
 async function serviceFor(tenant,kind){return poll('provisioned '+kind,async()=>Object.values((await state()).services).find(s=>s.variables.SQUIRE_OWNER_TENANT_ID===tenant&&s.variables.SQUIRE_RUNTIME_KIND===kind));}
-async function signup(browser,email,phone,name){
+async function signup(browser,email,phone,name,{fromDashboard=false}={}){
   const invite=await api(control,'/v1/operator/invitations',{email},'operator-integration-test-token');
   const context=await browser.newContext({viewport:{width:1280,height:900}});const page=await context.newPage();
   page.on('pageerror',error=>errors.push(error.message));
-  await page.goto(invite.signup_url);
+  const inviteUrl=new URL(invite.signup_url);
+  assert.equal(inviteUrl.pathname,'/dashboard');
+  if(!fromDashboard) inviteUrl.pathname='/';
+  await page.goto(inviteUrl.href);
   await page.fill('#email',email);await page.locator('#login-form button').click();
   const emailMessage=await poll('email verification',async()=>(await state()).emails.find(e=>e.to.includes(email)));
   const emailCode=emailMessage.text.match(/code is (\d{8})/)[1];
@@ -53,6 +56,12 @@ async function signup(browser,email,phone,name){
   try{
     const blocked=await fetch(web+'/api/v1/operator/invitations',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     assert.equal(blocked.status,404);note('production Caddy allowlist hides operator/service/runtime APIs');
+    const anonymous=await browser.newPage();
+    await anonymous.goto(web+'/dashboard');
+    await anonymous.getByRole('heading',{name:'Your Squire dashboard'}).waitFor();
+    await anonymous.getByRole('heading',{name:'Sign in to Squire'}).waitFor();
+    assert.equal((await anonymous.request.get(web+'/api/v1/account')).status(),401);
+    await anonymous.close();
     first=await signup(browser,'first@fixture.invalid','+15550000101','First Customer');
     await inject({chat_jid:first.jid,text:'My first trial request'});
     await poll('first model reply',async()=>(await state()).sends.find(s=>s.recipient===first.jid&&s.text==='Fixture model reply: My first trial request'));
@@ -61,12 +70,52 @@ async function signup(browser,email,phone,name){
     await inject({replay:true});await new Promise(r=>setTimeout(r,750));
     assert.equal((await state()).sends.filter(s=>s.text==='Fixture model reply: My first trial request').length,1);
     assert.equal((await me(first.page)).turns_used,1);note('provider replay does not duplicate model reply or trial quota');
-    const second=await signup(browser,'second@fixture.invalid','+15550000102','Second Customer');
+    const second=await signup(browser,'second@fixture.invalid','+15550000102','Second Customer',{fromDashboard:true});
     await inject({chat_jid:second.jid,text:'Only the second customer gets this'});
     await poll('second reply',async()=>(await state()).sends.find(s=>s.recipient===second.jid&&s.text.includes('Fixture model reply: Only the second')));
     const a=await serviceFor(first.account.tenant_id,'dm'),b=await serviceFor(second.account.tenant_id,'dm');
     const cross=await fetch(messaging+'/v1/outbound',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+a.variables.SQUIRE_EGRESS_TOKEN},body:JSON.stringify({conversation_id:b.variables.SQUIRE_CONVERSATION_ID,response_key:'cross-tenant-attempt',text:'must not escape'})});
     assert.equal(cross.status,403);note('two independent browser customers and scoped recipient isolation');
+    await first.page.goto(web+'/dashboard');
+    for(const customer of [first,second]) {
+      const email=customer.page.locator('#account-email');
+      await email.waitFor();
+      assert.equal(await email.textContent(),customer.account.email);
+      const dashboard=await (await customer.page.request.get(web+'/api/v1/account')).json();
+      assert.equal(dashboard.tenant_id,customer.account.tenant_id);
+    }
+    note('dashboard keeps each signed-in owner on their own account');
+    await first.page.route('**/api/v1/account',async route=>{
+      const response=await route.fetch();
+      await route.fulfill({response,json:{...await response.json(),setup_state:'setup_pending'}});
+    });
+    await first.page.reload();
+    await first.page.getByText('Setup pending. Your Squire is being prepared.',{exact:true}).waitFor();
+    await first.page.getByRole('button',{name:'Sign out'}).waitFor();
+    await first.page.unroute('**/api/v1/account');
+    note('a setup-pending agent still has account access');
+    await api(control,`/v1/service/tenants/${second.account.tenant_id}/state`,{state:'expired'},'b'.repeat(40));
+    let releaseApprovals;
+    const holdApprovals=new Promise(resolve=>{releaseApprovals=resolve;});
+    await second.page.route('**/api/v1/approvals',async route=>{
+      await holdApprovals;
+      await route.fulfill({json:{approvals:[{summary:'Private approval response',state:'pending'}]}});
+    });
+    const approvalsRequest=second.page.waitForRequest('**/api/v1/approvals');
+    await second.page.reload();
+    await second.page.getByText('Your trial has ended.',{exact:false}).waitFor();
+    assert.equal(await second.page.locator('#account-email').textContent(),second.account.email);
+    assert.equal(await second.page.getByRole('button',{name:'Approve a group'}).isEnabled(),false);
+    await approvalsRequest;
+    await second.page.getByRole('button',{name:'Sign out'}).click();
+    await second.page.getByRole('heading',{name:'Sign in to Squire'}).waitFor();
+    assert.equal((await second.page.request.get(web+'/api/v1/account')).status(),401);
+    const approvalsResponse=second.page.waitForResponse('**/api/v1/approvals');
+    releaseApprovals();
+    await (await approvalsResponse).finished();
+    await assert.rejects(second.page.getByText('Private approval response').waitFor({state:'attached',timeout:500}),{name:'TimeoutError'});
+    note('expired trial preserves dashboard access and sign-out clears private approvals');
+    await first.page.goto(web+'/trial');
     await first.page.locator('#group-button').click();await first.page.locator('#group-command').waitFor({state:'visible'});
     const command=await first.page.locator('#group-command').textContent();const group='120555001@g.us';
     await inject({chat_jid:group,chat_type:'group',sender_jid:first.jid,text:command});

@@ -48,6 +48,14 @@ class PilotInvitation(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow, sa_type=DateTime(timezone=True))
 
 
+class PilotOwnershipClaim(SQLModel, table=True):
+    tenant_id: str = Field(primary_key=True, foreign_key="tenant.id")
+    digest: str = Field(unique=True, index=True)
+    email: str
+    expires_at: datetime = Field(sa_type=DateTime(timezone=True))
+    consumed_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+
+
 class PilotCapacity(SQLModel, table=True):
     id: str = Field(primary_key=True, default="pilot")
     revision: int = 0

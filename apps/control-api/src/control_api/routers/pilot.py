@@ -10,13 +10,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 from control_api.auth import require_internal_token
 from control_api.config import get_settings
 from control_api.db import get_session
 from control_api.models import Tenant, TenantStatus, ProvisionJob, utcnow
+from control_api.pilot_claims import is_ownership_operator, lock_capacity, ownership_invitation_for, tenant_can_be_claimed
 from control_api.provisioning import as_aware, internal_url_for, service_name_for
-from control_api.pilot_models import (PilotAccount, PilotAuthChallenge, PilotSession, PilotInvitation, PilotCapacity, PilotAdmission, PilotRuntime, PilotEntitlement, PilotOperation, PilotExtension)
+from control_api.pilot_models import (PilotAccount, PilotAuthChallenge, PilotSession, PilotInvitation, PilotOwnershipClaim, PilotAdmission, PilotRuntime, PilotEntitlement, PilotOperation, PilotExtension)
 from control_api.pilot_security import *
 from control_api.clients.messaging import MessagingClient, send_auth_email
 
@@ -40,10 +42,19 @@ class Email(Strict):
 
 class Login(Email):
     invitation: str = Field(default="", max_length=128)
+    claim: str = Field(default="", max_length=128)
 
 class Verify(Strict):
     challenge_id: str = Field(max_length=64)
     code: str = Field(pattern=r"^\d{8}$")
+    claim: str = Field(default="", max_length=128)
+
+class OwnershipInvitation(Email):
+    tenant_id: str = Field(min_length=1, max_length=100)
+    ownership_verified: Literal[True]
+
+class OwnershipClaim(Strict):
+    invitation: str = Field(min_length=1, max_length=128)
 
 class Profile(Strict):
     invitation: str = Field(default="", max_length=128)
@@ -84,11 +95,6 @@ class Lifecycle(Strict):
     state: Literal["paused","deleted"]
 
 
-def lock_capacity(session):
-    # A write lock serializes seats on SQLite and row-locks the singleton on Postgres.
-    session.execute(update(PilotCapacity).where(PilotCapacity.id=="pilot").values(revision=PilotCapacity.revision+1))
-
-
 def invitation_for(session, email, token):
     if not token: return None
     inv = session.exec(select(PilotInvitation).where(PilotInvitation.digest==digest("invitation",token))).first()
@@ -97,11 +103,17 @@ def invitation_for(session, email, token):
 
 @router.post("/auth/start")
 def auth_start(body: Login, request: Request, session: Session=Depends(get_session)):
-    pilot_available(); check_origin(request)
+    check_origin(request)
     limit(session,"auth-ip:"+(request.client.host if request.client else "unknown"),200)
     limit(session,"auth-email:"+body.email,5)
     account=session.exec(select(PilotAccount).where(PilotAccount.email==body.email)).first()
-    eligible = bool(account and account.state!="deleted") or bool(invitation_for(session,body.email,body.invitation))
+    if account:
+        eligible = account.state != "deleted"
+    else:
+        eligible = bool(
+            (get_settings().pilot_enabled and invitation_for(session, body.email, body.invitation))
+            or ownership_invitation_for(session, body.email, body.claim)
+        )
     challenge_id=secrets.token_urlsafe(24)
     if eligible:
         code=f"{secrets.randbelow(100000000):08d}"
@@ -112,7 +124,7 @@ def auth_start(body: Login, request: Request, session: Session=Depends(get_sessi
 
 @router.post("/auth/verify")
 def auth_verify(body: Verify, request: Request, response: Response, session: Session=Depends(get_session)):
-    pilot_available(); check_origin(request)
+    check_origin(request)
     limit(session,"verify-ip:"+(request.client.host if request.client else "unknown"),300)
     claimed=session.execute(update(PilotAuthChallenge).where(PilotAuthChallenge.id==body.challenge_id, PilotAuthChallenge.consumed==False, PilotAuthChallenge.attempts<5, PilotAuthChallenge.expires_at>utcnow()).values(attempts=PilotAuthChallenge.attempts+1))
     if not claimed.rowcount:
@@ -122,34 +134,116 @@ def auth_verify(body: Verify, request: Request, response: Response, session: Ses
     if valid: row.consumed=True
     session.add(row);session.commit()
     if not valid: raise HTTPException(400,"invalid or expired code")
-    account=session.exec(select(PilotAccount).where(PilotAccount.email==row.email)).first()
-    if not account:
-        account=PilotAccount(id=secrets.token_hex(12),email=row.email); session.add(account);session.commit()
+    account_query = select(PilotAccount).where(PilotAccount.email == row.email)
+    account = session.exec(account_query).first()
+    if account is None:
+        if not get_settings().pilot_enabled and not ownership_invitation_for(session, row.email, body.claim):
+            raise HTTPException(400, "invalid or expired code")
+        try:
+            with session.begin_nested():
+                account = PilotAccount(id=secrets.token_hex(12), email=row.email)
+                session.add(account)
+        except IntegrityError:
+            # Separate valid codes for the same email can be verified concurrently.
+            account = session.exec(account_query).one_or_none()
+            if account is None:
+                raise
+    if account.state == "deleted":
+        raise HTTPException(400, "invalid or expired code")
     token,csrf=issue_session(session,account.id)
     response.set_cookie(COOKIE,token,httponly=True,secure=get_settings().pilot_cookie_secure,samesite="strict",max_age=604800,path="/")
     return {"csrf_token":csrf,"account_id":account.id}
 
 @router.post("/auth/logout")
-def logout(request:Request,response:Response,account=Depends(current_account),session:Session=Depends(get_session)):
+def logout(request:Request,response:Response,account=Depends(account_session),session:Session=Depends(get_session)):
     row=session.get(PilotSession,digest("session",request.cookies[COOKIE]));row.revoked=True;session.add(row);session.commit()
     response.delete_cookie(COOKIE,path="/");return {"signed_out":True}
 
+def account_summary(request, account, session, *, as_of=None):
+    entitlement = session.get(PilotEntitlement, account.tenant_id) if account.tenant_id else None
+    runtime = session.get(PilotRuntime, account.tenant_id) if account.tenant_id else None
+    admission = session.get(PilotAdmission, account.id)
+    admission_state = admission.state if admission else None
+    trial_state = entitlement.state if entitlement else None
+    expires_at = entitlement.expires_at if entitlement else None
+    # The dashboard reflects deadlines even when the lifecycle worker has not reconciled them yet.
+    if as_of is not None:
+        if admission_state == "reserved" and as_aware(admission.reserved_until) <= as_of:
+            admission_state = "reservation_expired"
+        if trial_state in {"active", "activating", "imported_active"} and expires_at and as_aware(expires_at) <= as_of:
+            trial_state = "expired"
+    settings = get_settings()
+    return {
+        "account_id": account.id,
+        "email": account.email,
+        "display_name": account.display_name,
+        "timezone": account.timezone,
+        "tenant_id": account.tenant_id,
+        "account_state": account.state,
+        "csrf_token": digest("csrf-derive", request.cookies[COOKIE]),
+        "consent_version": CONSENT,
+        "admission_state": admission_state,
+        "trial_state": trial_state,
+        "expires_at": expires_at,
+        "runtime_ready": bool(runtime and runtime.ready),
+        "service_whatsapp_number": settings.pilot_whatsapp_number,
+        "daily_turn_limit": settings.pilot_daily_turn_limit,
+        "turns_used": entitlement.daily_turns if entitlement else 0,
+    }
+
+
+@router.get("/account")
+def dashboard_account(request: Request, response: Response, account=Depends(account_session), session: Session=Depends(get_session)):
+    response.headers["Cache-Control"] = "no-store"
+    summary = account_summary(request, account, session, as_of=utcnow())
+    settings = get_settings()
+    summary["pilot_enabled"] = settings.pilot_enabled
+    summary["pilot_admission_open"] = settings.pilot_enabled and settings.pilot_admission_open
+    tenant = session.get(Tenant, account.tenant_id) if account.tenant_id else None
+    pilot_ready = summary["trial_state"] is None or summary["runtime_ready"]
+    if not account.tenant_id:
+        setup_state = "unlinked"
+    elif tenant is None or tenant.status in {TenantStatus.STOPPED, TenantStatus.DELETED} or account.state == "paused":
+        setup_state = "unavailable"
+    elif (tenant.status in {TenantStatus.RUNNING, TenantStatus.SLEEPING}
+            and tenant.dek_set and tenant.internal_url and pilot_ready):
+        setup_state = "ready"
+    else:
+        setup_state = "setup_pending"
+    return {**summary, "setup_state": setup_state}
+
+
+@router.post("/account/claim")
+def claim_ownership(body: OwnershipClaim, account=Depends(account_session), session: Session=Depends(get_session)):
+    lock_capacity(session)
+    session.refresh(account, with_for_update=True)
+    invitation = ownership_invitation_for(session, account.email, body.invitation)
+    if not invitation or not tenant_can_be_claimed(session, invitation.tenant_id):
+        raise HTTPException(403, "invalid or expired ownership invitation")
+    if account.tenant_id or account.state == "deleted":
+        raise HTTPException(409, "this account cannot link another agent")
+    account.tenant_id = invitation.tenant_id
+    invitation.consumed_at = utcnow()
+    session.commit()
+    return {"tenant_id": account.tenant_id}
+
+
 @router.get("/me")
 def me(request:Request,account=Depends(current_account),session:Session=Depends(get_session)):
-    entitlement=session.get(PilotEntitlement,account.tenant_id) if account.tenant_id else None
-    runtime=session.get(PilotRuntime,account.tenant_id) if account.tenant_id else None
-    admission=session.get(PilotAdmission,account.id)
     status=None
     if account.tenant_id:
         try: status=MessagingClient().request("GET",f"/v1/control/tenants/{account.tenant_id}")
         except HTTPException: status={"status":"temporarily_unavailable"}
-    return {"account_id":account.id,"email":account.email,"display_name":account.display_name,"timezone":account.timezone,"tenant_id":account.tenant_id,"account_state":account.state,"csrf_token":digest("csrf-derive",request.cookies[COOKIE]),"consent_version":CONSENT,"admission_state":admission.state if admission else None,"trial_state":entitlement.state if entitlement else None,"expires_at":entitlement.expires_at if entitlement else None,"runtime_ready":bool(runtime and runtime.ready),"messaging":status,"service_whatsapp_number":get_settings().pilot_whatsapp_number,"daily_turn_limit":get_settings().pilot_daily_turn_limit,"turns_used":entitlement.daily_turns if entitlement else 0}
+    return {**account_summary(request, account, session), "messaging": status}
 
 @router.post("/trial")
 def reserve(body:Profile,account=Depends(current_account),session:Session=Depends(get_session)):
     if not get_settings().pilot_admission_open: raise HTTPException(503,"pilot admission is paused")
     lock_capacity(session)
+    session.refresh(account, with_for_update=True)
     admission=session.get(PilotAdmission,account.id)
+    if account.state == "deleted" or (account.tenant_id and admission is None):
+        raise HTTPException(409, "this account cannot start a new trial")
     previous_entitlement=session.get(PilotEntitlement,account.tenant_id) if account.tenant_id else None
     if previous_entitlement and previous_entitlement.state=="deleted":raise HTTPException(409,"this setup has ended; contact the pilot operator before reserving another place")
     if admission and (admission.state=="accepted" or as_aware(admission.reserved_until)>utcnow()):
@@ -221,7 +315,29 @@ def extension(account=Depends(current_account),session:Session=Depends(get_sessi
 def invite(body:Email,session:Session=Depends(get_session)):
     pilot_available();token=secrets.token_urlsafe(32)
     row=PilotInvitation(id=secrets.token_hex(12),digest=digest("invitation",token),email=body.email,expires_at=utcnow()+timedelta(days=14))
-    session.add(row);session.commit();return {"id":row.id,"signup_url":get_settings().pilot_web_origin+"/#invite="+token,"expires_at":row.expires_at}
+    session.add(row);session.commit();return {"id":row.id,"signup_url":get_settings().pilot_web_origin.rstrip("/")+"/dashboard#invite="+token,"expires_at":row.expires_at}
+
+
+@router.post("/operator/ownership-invitations")
+def invite_ownership(body: OwnershipInvitation, request: Request, response: Response, session: Session=Depends(get_session)):
+    """Issue only after the operator verifies control of the existing agent."""
+    if not is_ownership_operator(request.headers.get("authorization", "")):
+        raise HTTPException(401, "ownership operator credential required")
+    lock_capacity(session)
+    account = session.exec(select(PilotAccount).where(PilotAccount.email == body.email)).first()
+    if (account and (account.tenant_id or account.state == "deleted")) or not tenant_can_be_claimed(session, body.tenant_id):
+        raise HTTPException(409, "this agent or account cannot be linked")
+    token = secrets.token_urlsafe(32)
+    expires_at = utcnow() + timedelta(days=1)
+    # One outstanding invitation per agent. Reissuing revokes the previous link.
+    session.merge(PilotOwnershipClaim(
+        tenant_id=body.tenant_id, email=body.email, digest=digest("ownership-invitation", token),
+        expires_at=expires_at, consumed_at=None,
+    ))
+    session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"signup_url": get_settings().pilot_web_origin.rstrip("/") + "/dashboard#claim=" + token, "expires_at": expires_at}
+
 
 @router.get("/service/tenants/{tenant_id}/entitlement",dependencies=[Depends(require_messaging_service)])
 def entitlement(tenant_id:str,runtime_id:str|None=None,session:Session=Depends(get_session)):
@@ -289,9 +405,13 @@ class FounderImport(Email):
     encryption_confirmed: Literal[True]
     consent_version: Literal["pilot-2026-11-15"]
 
-@router.post("/operator/founder",dependencies=[Depends(require_internal_token)])
-def founder(body:FounderImport,session:Session=Depends(get_session)):
+@router.post("/operator/founder")
+def founder(body:FounderImport,request: Request,session:Session=Depends(get_session)):
     """Adopt a rehearsed runtime; never reads or copies private volume contents."""
+    authorization = request.headers.get("authorization", "")
+    ownership_operator = is_ownership_operator(authorization)
+    if not ownership_operator:
+        require_internal_token(authorization)
     pilot_available();lock_capacity(session)
     founder_image=get_settings().pilot_founder_image
     if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}",founder_image):raise HTTPException(503,"immutable founder-compatible image must be configured before import")
@@ -299,14 +419,23 @@ def founder(body:FounderImport,session:Session=Depends(get_session)):
     if existing:
         if existing.scope_id!=body.conversation_id: raise HTTPException(409,"founder already imported with a different scope")
         return {"tenant_id":existing.id,"state":existing.state}
+    tenant = session.get(Tenant, body.tenant_id)
+    if tenant:
+        if not ownership_operator:
+            raise HTTPException(401, "ownership operator credential required")
+        if not tenant_can_be_claimed(session, tenant.id):
+            raise HTTPException(409, "this agent cannot be linked")
     occupied=session.exec(select(func.count()).select_from(PilotAdmission).where((PilotAdmission.state=="accepted") | ((PilotAdmission.state=="reserved") & (PilotAdmission.reserved_until>utcnow())))).one()
     if occupied>=get_settings().pilot_seat_limit: raise HTTPException(409,"pilot is full")
     account=session.exec(select(PilotAccount).where(PilotAccount.email==body.email)).first()
-    if account and account.tenant_id and account.tenant_id!=body.tenant_id: raise HTTPException(409,"account already bound")
+    if account and (account.state == "deleted" or (account.tenant_id and account.tenant_id != body.tenant_id)):
+        raise HTTPException(409,"account already bound or unavailable")
     account=account or PilotAccount(id=secrets.token_hex(12),email=body.email)
     account.tenant_id=body.tenant_id;account.display_name=body.display_name;account.timezone=body.timezone;account.consent_version=body.consent_version;account.consent_at=utcnow()
-    tenant=session.get(Tenant,body.tenant_id)
     if tenant is None: tenant=Tenant(id=body.tenant_id,email=body.email)
+    previous_invitation = session.get(PilotOwnershipClaim, tenant.id)
+    if previous_invitation:
+        session.delete(previous_invitation)
     tenant.railway_service_id=body.service_id;tenant.railway_volume_id=body.volume_id;tenant.railway_service_name=body.service_name;tenant.internal_url=body.internal_url;tenant.dek_set=True;tenant.image_ref=founder_image
     session.add(tenant);session.add(account);session.flush()
     session.add(PilotAdmission(account_id=account.id,state="accepted",reserved_until=utcnow(),accepted_at=utcnow()))

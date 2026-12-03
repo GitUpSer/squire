@@ -68,8 +68,7 @@ def check_origin(request: Request):
         raise HTTPException(403, "invalid request origin")
 
 
-def current_account(request: Request, session: Session = Depends(get_session)) -> PilotAccount:
-    pilot_available()
+def account_session(request: Request, session: Session = Depends(get_session)) -> PilotAccount:
     token = request.cookies.get(COOKIE, "")
     if not token:
         raise HTTPException(401, "sign in required")
@@ -85,6 +84,11 @@ def current_account(request: Request, session: Session = Depends(get_session)) -
     if account is None or account.state == "deleted":
         raise HTTPException(401, "account unavailable")
     return account
+
+
+def current_account(request: Request, session: Session = Depends(get_session)) -> PilotAccount:
+    pilot_available()
+    return account_session(request, session)
 
 
 def limit(session: Session, key: str, maximum: int, seconds: int = 3600):
