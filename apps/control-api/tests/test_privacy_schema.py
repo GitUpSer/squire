@@ -41,7 +41,7 @@ FORBIDDEN_COLUMN_SUBSTRINGS = [
 # counters and gauges -- and note that the fleet metrics are named `updates_*`, not
 # `messages_*`, both because Telegram calls them updates and because the forbidden
 # substring below must keep meaning what it says.
-ALLOWED_TABLES = {"tenant", "bot", "provisionjob", "heartbeat", "waitlist"} | {"pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension"}
+ALLOWED_TABLES = {"tenant", "bot", "provisionjob", "heartbeat", "waitlist"} | {"pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotownershipclaim", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension"}
 
 
 def test_only_expected_tables_exist():
@@ -195,6 +195,7 @@ EXPECTED_COLUMNS.update({
     "pilotauthchallenge": set("id email digest expires_at attempts consumed created_at".split()),
     "pilotsession": set("digest account_id csrf_digest expires_at revoked created_at".split()),
     "pilotinvitation": set("id digest email expires_at account_id state created_at".split()),
+    "pilotownershipclaim": {"tenant_id", "digest", "email", "expires_at", "consumed_at"},
     "pilotcapacity": {"id", "revision"},
     "pilotadmission": set("account_id invitation_id state reserved_until accepted_at created_at".split()),
     "pilotruntime": set("id owner_tenant_id scope_id kind generation ready registered model_ready deployment_generation scope_generation state last_seen_at created_at".split()),

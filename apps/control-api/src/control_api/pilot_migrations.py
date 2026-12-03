@@ -10,7 +10,7 @@ def migrate(engine):
     with engine.begin() as conn:
         if engine.dialect.name == "postgresql":
             conn.execute(text("SELECT pg_advisory_xact_lock(741920260)"))
-        names = {"tenant", "bot", "heartbeat", "waitlist", "provisionjob", "pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension"}
+        names = {"tenant", "bot", "heartbeat", "waitlist", "provisionjob", "pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotownershipclaim", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension"}
         SQLModel.metadata.create_all(conn, tables=[SQLModel.metadata.tables[name] for name in names])
         # create_all does not ALTER. Refuse startup on incompatible existing pilot
         # tables rather than silently mark an incomplete schema as migrated.
@@ -21,12 +21,14 @@ def migrate(engine):
                 expected = set(SQLModel.metadata.tables[name].columns.keys())
                 if actual != expected: raise RuntimeError(f"pilot schema migration required for {name}")
         with Session(bind=conn) as session:
-            if session.exec(__import__("sqlmodel").select(PilotSchemaRevision).where(PilotSchemaRevision.id > 2)).first():
+            if session.exec(__import__("sqlmodel").select(PilotSchemaRevision).where(PilotSchemaRevision.id > 3)).first():
                 raise RuntimeError("database pilot revision is newer than this application")
             if session.get(PilotSchemaRevision, 1) is None:
                 session.add(PilotSchemaRevision(id=1))
             if session.get(PilotSchemaRevision, 2) is None:
                 session.add(PilotSchemaRevision(id=2))
+            if session.get(PilotSchemaRevision, 3) is None:
+                session.add(PilotSchemaRevision(id=3))
             if session.get(PilotCapacity, "pilot") is None:
                 session.add(PilotCapacity(id="pilot"))
             session.flush()

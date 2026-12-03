@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 from control_api.config import get_settings
 from control_api.db import get_engine
-from control_api.models import Tenant, utcnow
-from control_api.pilot_models import PilotAccount, PilotAdmission, PilotEntitlement, PilotRuntime, PilotTurn, PilotInvitation, PilotAuthChallenge
+from control_api.models import Tenant, TenantStatus, ProvisionJob, utcnow
+from control_api.pilot_models import PilotAccount, PilotAdmission, PilotEntitlement, PilotRuntime, PilotTurn, PilotInvitation, PilotAuthChallenge, PilotOwnershipClaim
 from control_api.pilot_security import digest, issue_session, runtime_token
 
 @pytest.fixture
@@ -399,3 +399,112 @@ def test_founder_import_requires_immutable_special_image(pilot,monkeypatch):
     with Session(get_engine()) as session:
         assert session.get(Tenant,"founder-one").image_ref==image
         assert session.get(PilotEntitlement,"founder-one").state=="imported_active"
+
+
+@pytest.fixture
+def ownership_operator(monkeypatch):
+    token = "test-only-separate-ownership-operator-key"
+    monkeypatch.setattr(get_settings(), "pilot_ownership_operator_token", token)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def issue_ownership_invitation(client, headers, tenant_id, email):
+    response = client.post("/v1/operator/ownership-invitations", headers=headers, json={
+        "tenant_id": tenant_id, "email": email, "ownership_verified": True,
+    })
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    url = response.json()["signup_url"]
+    assert url.startswith("http://testserver/dashboard#claim=")
+    return url.split("#claim=", 1)[1]
+
+
+def test_verified_ownership_links_only_the_invited_email_once(pilot, ownership_operator, auth, monkeypatch):
+    with Session(get_engine()) as session:
+        session.add(Tenant(id="legacy-one", email="old-unverified@example.com", status=TenantStatus.STOPPED))
+        session.commit()
+    monkeypatch.setattr(get_settings(), "pilot_enabled", False)
+    sent = []
+    monkeypatch.setattr("control_api.routers.pilot.send_auth_email", lambda email, code, challenge: sent.append((email, code)))
+    owner_email = "owner@example.com"
+    issue_body = {"tenant_id": "legacy-one", "email": owner_email, "ownership_verified": True}
+    issue_path = "/v1/operator/ownership-invitations"
+    assert pilot.post(issue_path, headers=auth, json=issue_body).status_code == 401
+    assert pilot.post(issue_path, headers=ownership_operator, json={**issue_body, "ownership_verified": False}).status_code == 422
+    token = issue_ownership_invitation(pilot, ownership_operator, "legacy-one", "OWNER@example.com")
+    assert sent == []
+    claim = {"invitation": token}
+    assert pilot.post("/v1/account/claim", json=claim).status_code == 401
+
+    other = TestClient(pilot.app, headers={"origin": "http://testserver"})
+    account_client(other, "other@example.com")
+    assert other.post("/v1/account/claim", json=claim).status_code == 403
+    assert other.get("/v1/account").json()["tenant_id"] is None
+    assert pilot.post("/v1/auth/start", json={"email": "unrecognized@example.com", "claim": token}).status_code == 200
+    assert pilot.post("/v1/auth/start", json={"email": owner_email, "invitation": token}).status_code == 200
+    assert sent == []
+
+    started = pilot.post("/v1/auth/start", json={"email": owner_email, "claim": token})
+    assert [email for email, _ in sent] == [owner_email]
+    verified = pilot.post("/v1/auth/verify", json={
+        "challenge_id": started.json()["challenge_id"], "code": sent[0][1], "claim": token,
+    })
+    assert verified.status_code == 200, verified.text
+    assert pilot.post("/v1/account/claim", json=claim).status_code == 403
+    pilot.headers["x-csrf-token"] = verified.json()["csrf_token"]
+    assert pilot.post("/v1/account/claim", json=claim, headers={"origin": "https://other.example.com"}).status_code == 403
+    accepted = pilot.post("/v1/account/claim", json=claim)
+    assert accepted.json() == {"tenant_id": "legacy-one"}
+    assert pilot.get("/v1/account").json()["tenant_id"] == "legacy-one"
+    assert pilot.post("/v1/account/claim", json=claim).status_code == 403
+    assert pilot.post(issue_path, headers=ownership_operator, json=issue_body).status_code == 409
+    with Session(get_engine()) as session:
+        record = session.get(PilotOwnershipClaim, "legacy-one")
+        assert record.consumed_at and record.digest == digest("ownership-invitation", token)
+        assert session.get(Tenant, "legacy-one").status == TenantStatus.STOPPED
+        assert session.get(PilotEntitlement, "legacy-one") is None
+        assert session.exec(select(ProvisionJob)).all() == []
+
+
+def test_ownership_invitation_reissue_expiration_and_target_checks(pilot, ownership_operator):
+    with Session(get_engine()) as session:
+        runtime_state(session, runtime="group-one", kind="group")
+        session.add(Tenant(id="legacy-two", email="legacy@example.com"))
+        session.commit()
+    old = issue_ownership_invitation(pilot, ownership_operator, "legacy-two", "first@example.com")
+    new = issue_ownership_invitation(pilot, ownership_operator, "legacy-two", "second@example.com")
+    account_client(pilot, "first@example.com")
+    assert pilot.post("/v1/account/claim", json={"invitation": old}).status_code == 403
+    account_client(pilot, "second@example.com")
+    with Session(get_engine()) as session:
+        session.get(PilotOwnershipClaim, "legacy-two").expires_at = utcnow() - timedelta(seconds=1)
+        session.commit()
+    assert pilot.post("/v1/account/claim", json={"invitation": new}).status_code == 403
+    new = issue_ownership_invitation(pilot, ownership_operator, "legacy-two", "second@example.com")
+    with Session(get_engine()) as session:
+        session.get(Tenant, "legacy-two").status = TenantStatus.DELETED
+        session.commit()
+    assert pilot.post("/v1/account/claim", json={"invitation": new}).status_code == 403
+    for tenant_id in ("group-one", "legacy-two"):
+        assert pilot.post("/v1/operator/ownership-invitations", headers=ownership_operator, json={
+            "tenant_id": tenant_id, "email": "second@example.com", "ownership_verified": True,
+        }).status_code == 409
+
+
+def test_shared_internal_token_cannot_import_existing_unlinked_tenant(pilot, ownership_operator, auth, monkeypatch):
+    from control_api.routers.pilot import FounderImport
+    tenant_id = "legacy-founder"
+    with Session(get_engine()) as session:
+        session.add(Tenant(id=tenant_id, email="legacy@example.com"))
+        session.commit()
+    monkeypatch.setattr(get_settings(), "pilot_founder_image", "ghcr.io/org/image@sha256:" + "a" * 64)
+    invitation = issue_ownership_invitation(pilot, ownership_operator, tenant_id, "old-owner@example.com")
+    body = FounderImport(email="founder@example.com", tenant_id=tenant_id, conversation_id="founder-dm",
+        service_id="founder-service", volume_id="founder-volume", service_name="founder",
+        internal_url="http://founder.railway.internal:8080", display_name="Founder",
+        encryption_confirmed=True, consent_version="pilot-2026-11-15").model_dump()
+    assert pilot.post("/v1/operator/founder", headers=auth, json=body).status_code == 401
+    response = pilot.post("/v1/operator/founder", headers=ownership_operator, json=body)
+    assert response.status_code == 200, response.text
+    account_client(pilot, "old-owner@example.com")
+    assert pilot.post("/v1/account/claim", json={"invitation": invitation}).status_code == 403

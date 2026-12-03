@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     pilot_enabled: bool = False
     pilot_admission_open: bool = False
     pilot_secret: str = ""
+    pilot_ownership_operator_token: str = Field(default="", repr=False)
     pilot_web_origin: str = "https://app.thesquire.co"
     pilot_cookie_secure: bool = True
     pilot_seat_limit: int = 20

@@ -3,6 +3,7 @@ import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta, datetime
+from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -10,7 +11,7 @@ from sqlmodel import Session, select
 from control_api.config import get_settings
 from control_api import db
 from control_api.models import Tenant, utcnow
-from control_api.pilot_models import PilotAccount, PilotInvitation, PilotRuntime, PilotEntitlement, PilotAdmission, PilotTurn, PilotOperation
+from control_api.pilot_models import PilotAccount, PilotInvitation, PilotOwnershipClaim, PilotRuntime, PilotEntitlement, PilotAdmission, PilotTurn, PilotOperation
 from control_api.pilot_security import digest, issue_session
 
 @pytest.fixture
@@ -49,6 +50,48 @@ def test_concurrent_signups_never_oversubscribe_twenty(postgres):
     assert statuses.count(200)==20
     assert statuses.count(409)==10
     with Session(db.get_engine()) as session: assert len(session.exec(select(PilotAdmission)).all())==20
+
+
+@pytest.mark.parametrize("competitor", ["same_claim", "different_claim", "trial"])
+def test_concurrent_ownership_links_only_one_agent(postgres, competitor):
+    email = "claim-owner@example.com"
+    with Session(db.get_engine()) as session:
+        session.add(PilotAccount(id="claim-owner", email=email))
+        for name in ("first", "second"):
+            session.add(Tenant(id=name, email=f"{name}@example.com"))
+        session.flush()
+        for name in ("first", "second"):
+            session.add(PilotOwnershipClaim(tenant_id=name, email=email,
+                digest=digest("ownership-invitation", name), expires_at=utcnow()+timedelta(hours=1)))
+        session.add(PilotInvitation(id="trial", email=email,
+            digest=digest("invitation", "trial"), expires_at=utcnow()+timedelta(hours=1)))
+        session.commit()
+        token, csrf = issue_session(session, "claim-owner")
+
+    claim = ("/v1/account/claim", {"invitation": "first"})
+    second = {
+        "same_claim": claim,
+        "different_claim": ("/v1/account/claim", {"invitation": "second"}),
+        "trial": ("/v1/trial", {"invitation": "trial", "display_name": "Customer", "timezone": "UTC",
+                             "consent_version": "pilot-2026-11-15"}),
+    }[competitor]
+    barrier = Barrier(2)
+
+    def submit(request):
+        path, body = request
+        with TestClient(postgres) as client:
+            client.cookies.set("squire_session", token)
+            barrier.wait(timeout=10)
+            return client.post(path, headers={"origin": "http://testserver", "x-csrf-token": csrf}, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(submit, (claim, second)))
+    assert sorted(response.status_code for response in responses) == [200, 403 if competitor == "same_claim" else 409]
+    linked = next(response.json()["tenant_id"] for response in responses if response.status_code == 200)
+    with Session(db.get_engine()) as session:
+        assert session.get(PilotAccount, "claim-owner").tenant_id == linked
+        consumed_claims = session.exec(select(PilotOwnershipClaim).where(PilotOwnershipClaim.consumed_at.is_not(None))).all()
+        assert [claim.tenant_id for claim in consumed_claims] == ([linked] if linked in {"first", "second"} else [])
 
 
 def seed_runtime(active):
