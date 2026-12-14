@@ -395,8 +395,13 @@ def send(claim: Claim, client: httpx.Client) -> None:
             db.add(row)
             db.commit()
         submitted = True
-        response = client.post(settings().transport_url.rstrip("/") + "/v1/send",
-                               headers=_transport_headers(), json=outgoing, timeout=60)
+        try:
+            response = client.post(settings().transport_url.rstrip("/") + "/v1/send",
+                                   headers=_transport_headers(), json=outgoing, timeout=60)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            # No connection carried the request. Release the lease for the same operation ID.
+            finish_outbound(claim, "queued", error="transport_connection_unavailable")
+            return
         response.raise_for_status()
         result = response.json()
         if result.get("status") == "accepted" and result.get("provider_message_id"):
