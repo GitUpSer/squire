@@ -49,8 +49,12 @@ class Ledger:
             if existing and generation < int(json.loads(existing[0])):
                 raise Conflict("configured generation is older than durable fence")
             self._put(db, "generation", generation)
-            # A config change can disable sends; enabling is an explicit operator action.
-            if not enabled or self.get("outbound_enabled") is None:
+            # Preserve deliberate pauses across logout, recovery, and process restarts.
+            previous = self.get("outbound_enabled")
+            if not enabled or (previous is False and self.get("operator_paused") is None
+                               and not self.get("logged_out") and not self.get("founder_reconnect")):
+                self._put(db, "operator_paused", True)
+            if not enabled or previous is None:
                 self._put(db, "outbound_enabled", enabled)
             db.execute("UPDATE sends SET state='uncertain', error_code='process_restarted' WHERE state='dispatching'")
 
@@ -68,14 +72,22 @@ class Ledger:
         with self.connection() as db:
             self._put(db, key, value)
 
+    def mark_logged_out(self):
+        with self.connection() as db:
+            self._put(db, "logged_out", True)
+            self._put(db, "outbound_enabled", False)
+
     def control(self, *, generation: int, outbound_enabled: bool):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             old = json.loads(db.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()[0])
             if generation < old:
                 raise Conflict("stale_generation")
+            if outbound_enabled and self.get("logged_out", False):
+                raise Conflict("logged_out")
             self._put(db, "generation", generation)
             self._put(db, "outbound_enabled", outbound_enabled)
+            self._put(db, "operator_paused", not outbound_enabled)
 
     def begin_send(self, operation_id, fingerprint, generation):
         with self.connection() as db:

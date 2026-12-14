@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     broker_token: str = Field(min_length=32)
     operator_token: str = Field(min_length=32)
     backup_token: str | None = Field(default=None, min_length=32)
+    recovery_token: str | None = Field(default=None, min_length=32)
+    recovery_phone: str | None = Field(default=None, validation_alias="PILOT_WHATSAPP_NUMBER")
     backup_recipient: str | None = None
     messaging_token: str = Field(min_length=32, validation_alias="MESSAGING_TRANSPORT_TOKEN")
     messaging_url: str
@@ -39,6 +41,9 @@ class Settings(BaseSettings):
             raise ValueError("transport principals require distinct credentials")
         if self.backup_token and self.backup_token in {self.broker_token, self.operator_token, self.messaging_token}:
             raise ValueError("backup principal requires distinct credential")
+        if self.recovery_token and (not self.recovery_phone or self.recovery_token in
+                                    {self.broker_token, self.operator_token, self.messaging_token, self.backup_token}):
+            raise ValueError("recovery requires an owner number and a distinct credential")
         if not self.messaging_url.startswith(("https://", "http://")):
             raise ValueError("messaging URL must be HTTP(S)")
         return self

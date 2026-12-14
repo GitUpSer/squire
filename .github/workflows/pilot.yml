@@ -1,10 +1,10 @@
 name: pilot acceptance
 on:
   pull_request:
-    paths: ["apps/trial-proxy/**", "apps/messaging/**", "apps/whatsapp-transport/**", "apps/pilot-web/**", "apps/control-api/**", "tenant-image/**", "tests/pilot/**", ".github/workflows/pilot.yml"]
+    paths: ["apps/trial-proxy/**", "apps/messaging/**", "apps/whatsapp-transport/**", "apps/whatsapp-recovery/**", "infra/*whatsapp*.py", "infra/whatsapp-watchdog.Dockerfile", "apps/pilot-web/**", "apps/control-api/**", "tenant-image/**", "tests/pilot/**", ".github/workflows/pilot.yml"]
   push:
     branches: [main, pilot/wacli-20]
-    paths: ["apps/trial-proxy/**", "apps/messaging/**", "apps/whatsapp-transport/**", "apps/pilot-web/**", "apps/control-api/**", "tenant-image/**", "tests/pilot/**", ".github/workflows/pilot.yml"]
+    paths: ["apps/trial-proxy/**", "apps/messaging/**", "apps/whatsapp-transport/**", "apps/whatsapp-recovery/**", "infra/*whatsapp*.py", "infra/whatsapp-watchdog.Dockerfile", "apps/pilot-web/**", "apps/control-api/**", "tenant-image/**", "tests/pilot/**", ".github/workflows/pilot.yml"]
 permissions:
   contents: read
 concurrency:
@@ -43,6 +43,12 @@ jobs:
           /tmp/pilot-messaging/bin/pip install -e 'apps/messaging[dev]'
           /tmp/pilot-transport/bin/pip install -e 'apps/whatsapp-transport[test]'
           /tmp/pilot-proxy/bin/pip install 'litellm[proxy]==1.94.2' pytest pyyaml 'prisma==0.15.0' 'psycopg[binary]==3.3.9'
+      - name: Test WhatsApp recovery and alerting
+        env:
+          PYTHONPATH: apps/whatsapp-recovery:infra
+        run: |
+          /tmp/pilot-transport/bin/pip install -r apps/whatsapp-recovery/requirements.txt
+          /tmp/pilot-transport/bin/python -m pytest apps/whatsapp-recovery/tests infra/test_reconnect_whatsapp.py infra/test_whatsapp_phone_console.py infra/test_whatsapp_watchdog.py -q
       - name: PostgreSQL control and messaging tests
         env:
           PILOT_TEST_POSTGRES_URL: postgresql+psycopg://squire_test:test-only@127.0.0.1:5432/squire_test

@@ -6,7 +6,7 @@ import os
 import socket
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -44,9 +44,15 @@ def create_app(settings=None, *, cli=None, client=None):
     broker = Broker(settings, cli, ledger, supervisor, capture)
     retention = Retention(settings, cli, ledger, supervisor, capture)
     media = Media(settings, cli)
+    recovery = None
+    if settings.recovery_token and not settings.pairing_mode:
+        from .recovery_pair import RecoveryPair, RecoveryPairError
+        recovery = RecoveryPair(settings, supervisor, capture, ledger, settings.recovery_phone)
+    capture_task = None
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal capture_task
         if settings.pairing_mode:
             # SSH remains available, but the private interactive pair CLI is the
             # only owner of the account store/lock in this boot mode.
@@ -58,14 +64,18 @@ def create_app(settings=None, *, cli=None, client=None):
         await supervisor.start()
         try:
             ledger.initialize(settings.generation, settings.outbound_enabled)
-            task = asyncio.create_task(capture.follow())
+            capture_task = asyncio.create_task(capture.follow())
             retention_task = asyncio.create_task(retention.follow())
+            if recovery:
+                recovery.schedule_resume()
             try:
                 yield
             finally:
-                task.cancel()
+                if recovery:
+                    await recovery.close()
+                capture_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                    await capture_task
                 retention_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await retention_task
@@ -142,13 +152,70 @@ def create_app(settings=None, *, cli=None, client=None):
             request._body = b"".join(parts)
         return await call_next(request)
 
+    if recovery:
+        async def owner_recovery(authorization: str | None = Header(default=None)):
+            await principal(authorization, settings.recovery_token)
+
+        api = APIRouter(prefix="/v1/recovery", dependencies=[Depends(owner_recovery)])
+
+        @app.exception_handler(RecoveryPairError)
+        async def recovery_conflict(request, exc):
+            return JSONResponse(status_code=409, content={"error": "recovery_conflict"})
+
+        @api.get("/state")
+        async def recovery_state():
+            return recovery.status()
+
+        @api.get("/qr")
+        async def recovery_qr():
+            qr = recovery.qr()
+            if not qr:
+                raise HTTPException(409, "no_current_qr")
+            return JSONResponse({"qr": qr}, headers={"Cache-Control": "no-store"})
+
+        @api.post("/start")
+        async def start_recovery():
+            return await recovery.start()
+
+        @api.post("/start-phone")
+        async def start_phone_recovery():
+            return await recovery.start("phone")
+
+        @api.get("/phone-code")
+        async def recovery_phone_code():
+            code = recovery.phone_code()
+            if not code:
+                raise HTTPException(409, "no_current_phone_code")
+            return JSONResponse({"code": code}, headers={"Cache-Control": "no-store"})
+
+        @api.post("/resume")
+        async def resume_recovery():
+            return await recovery.resume()
+
+        app.include_router(api)
+
     @app.get("/healthz")
     async def health():
         return {"alive": True}
 
+    def capture_ready():
+        return supervisor.connected and ledger.get("capture_enabled", False) and not capture.error
+
     @app.get("/readyz")
     async def ready():
-        ready = supervisor.connected and ledger.get("capture_enabled", False) and not capture.error
+        ready = capture_ready()
+        return JSONResponse(status_code=200 if ready else 503, content={"ready": bool(ready)})
+
+    @app.get("/reply-readyz")
+    async def reply_ready():
+        ready = (
+            not settings.pairing_mode
+            and capture_ready()
+            and supervisor.task is not None and not supervisor.task.done()
+            and capture_task is not None and not capture_task.done()
+            and not ledger.get("logged_out", False)
+            and ledger.get("outbound_enabled", False)
+        )
         return JSONResponse(status_code=200 if ready else 503, content={"ready": bool(ready)})
 
     @app.get("/v1/status", dependencies=[Depends(operator)])
@@ -159,7 +226,7 @@ def create_app(settings=None, *, cli=None, client=None):
             outbound_enabled=ledger.get("outbound_enabled", False), capture_enabled=ledger.get("capture_enabled", False),
             capture_error=capture.error, last_commit=capture.last_commit,
             retention=ledger.get("retention_status"),
-            capabilities={"native_mentions": False, "reply_to": True, "group_info": True,
+            capabilities={"automatic_recovery_resume": bool(recovery), "native_mentions": False, "reply_to": True, "group_info": True,
                           "media_download": True, "media_send": True, "media_max_bytes": 10485760}, wacli_version="0.26.0")
 
     @app.post("/v1/send", dependencies=[Depends(messaging)])

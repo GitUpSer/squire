@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import signal
 
@@ -30,36 +31,57 @@ class Supervisor:
         if self.settings.sync_enabled:
             self.task = asyncio.create_task(self.follow())
 
+    def record_logout(self):
+        self.connected = False
+        self.ledger.mark_logged_out()
+        logging.getLogger(__name__).critical("WhatsApp session revoked; pairing required")
+
     async def follow(self):
         delay = 1
         while not self.stopping:
-            if self.paused or self.ledger.get("logged_out", False):
+            if self.paused:
                 await asyncio.sleep(1)
                 continue
             try:
                 async with self.lock:
                     if self.paused or self.stopping:
                         continue
+                    # The CLI can persist revocation before its event reaches us.
+                    if self.ledger.get("logged_out", False) or (self.settings.store_dir / "SESSION_REVOKED").exists():
+                        self.record_logout()
+                        return
                     self.process = await asyncio.create_subprocess_exec(
                         *self.cli.argv("--events", "sync", "--follow", "--max-reconnect", "0",
+                                       "--stale-threshold", "90s",
                                        "--max-db-size", self.settings.max_db_size,
                                        "--send-spacing", f"{self.settings.send_spacing_seconds}s"),
                         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
                         start_new_session=True, limit=1024 * 1024)
                     proc = self.process
+                revoked = False
                 while line := await proc.stderr.readline():
+                    if revoked:
+                        # Drain until wacli finishes its own session-store cleanup.
+                        continue
                     try:
-                        event = json.loads(line).get("event")
+                        entry = json.loads(line)
+                        event = entry.get("event")
                     except (ValueError, AttributeError):
                         continue
                     if event == "connected":
                         self.connected, delay = True, 1
-                    elif event in {"disconnected", "logged_out"}:
+                    elif event in ("disconnected", "reconnecting", "stream_replaced", "stale"):
                         self.connected = False
-                        if event == "logged_out":
-                            self.ledger.put("logged_out", True)
-                            self.ledger.put("outbound_enabled", False)
+                    elif event == "logged_out":
+                        self.record_logout()
+                        revoked = True
+                    elif event == "warning" and isinstance(entry.get("data"), dict):
+                        if entry["data"].get("code") == "undecryptable_message":
+                            # These events have no message row. Keep the signal without logging sender or message IDs.
+                            logging.getLogger(__name__).warning("WhatsApp received an undecryptable message")
                 await proc.wait()
+                if revoked:
+                    return
             except (OSError, ValueError):
                 self.ledger.put("sync_error", "process_failed")
             finally:

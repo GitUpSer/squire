@@ -217,6 +217,38 @@ def test_uncertain_submission_is_terminal_and_stale_worker_cannot_send():
     assert claim_outbound() is None
 
 
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_reply_retries_when_no_connection_carried_the_request(failure):
+    binding = imported()
+    runtime(binding)
+    with Session(engine()) as db:
+        queue_text(db, tenant_id="owner", binding=db.get(Binding, binding), response_key="one", text="hello")
+        db.commit()
+    enable()
+    operations = []
+    def handler(request):
+        if request.url.path.endswith("entitlement"):
+            return httpx.Response(200, json={"allowed": True, "state": "imported_active", "runtime_ready": True})
+        operations.append(json.loads(request.content)["operation_id"])
+        if len(operations) == 1:
+            raise failure("connection unavailable")
+        return httpx.Response(200, json={"status": "accepted", "provider_message_id": "receipt"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        first = claim_outbound()
+        send(first, client)
+        with Session(engine()) as db:
+            reply = db.get(Outbox, first.id)
+            assert reply.state == "queued"
+            assert reply.next_attempt_at > now()
+            reply.next_attempt_at = 0
+            db.commit()
+        send(claim_outbound(), client)
+    with Session(engine()) as db:
+        assert db.get(Outbox, first.id).state == "accepted"
+    assert operations == [first.id, first.id]
+
+
 def test_crash_after_dispatch_intent_recovers_uncertain():
     binding = imported()
     with Session(engine()) as db:
