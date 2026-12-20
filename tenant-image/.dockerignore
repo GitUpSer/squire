@@ -31,6 +31,10 @@
 !overlay/managed/**
 !overlay/gate/
 !overlay/gate/**
+!vault/
+!vault/squire_vault.py
+!vault/s6/
+!vault/s6/**
 # Secrets and transient files remain excluded even inside an allowed directory.
 **/.env
 **/.env.*
