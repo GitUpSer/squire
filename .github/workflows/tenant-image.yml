@@ -168,7 +168,7 @@ jobs:
           bash tenant-image/patches/apply-patches.sh "$HERMES_SOURCE"
           python -m pip install -r tenant-image/overlay/requirements-test.lock
           python -m pip install --no-deps -e tenant-image/overlay/plugin
-          python -m pytest tenant-image/overlay/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py -q --disable-warnings --maxfail=2
+          python -m pytest tenant-image/overlay/tests tenant-image/vault/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py -q --disable-warnings --maxfail=2
 
       - name: Verify founder transforms and encrypted backup restoration
         env:
@@ -261,7 +261,7 @@ jobs:
         if: steps.present.outputs.exists == 'true'
         run: |
           set -euo pipefail
-          python3 -m compileall -q tenant-image/bin tenant-image/tests
+          python3 -m compileall -q tenant-image/bin tenant-image/tests tenant-image/vault
           echo "python sources compile"
 
       - name: Templates parse (YAML / JSON)

@@ -1,0 +1,276 @@
+"""Calendar and GitHub connections for a customer's own private agent.
+
+Customer tokens pass through this process's memory on their way to the tenant's
+vault. They are never logged, never written to the database and never returned to
+the browser. Squire's own app secrets never leave this service.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import hashlib
+import secrets
+import time
+from datetime import timedelta
+from typing import Annotated, Literal
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from pydantic import Field
+from sqlalchemy import update
+from sqlmodel import Session, select
+
+from control_api.clients.vault import VaultClient
+from control_api.config import get_settings
+from control_api.db import get_session
+from control_api.models import Tenant, TenantStatus, utcnow
+from control_api.pilot_models import PilotOAuthAttempt, PilotRuntime
+from control_api.pilot_security import COOKIE, current_account, digest, limit, require_runtime
+from control_api.routers.pilot import Strict
+
+router = APIRouter(prefix="/v1", tags=["connections"])
+
+Provider = Literal["google_calendar", "github"]
+CALENDAR_EVENTS = "https://www.googleapis.com/auth/calendar.events"
+# `openid email` only so the token response carries an id_token naming the account.
+GOOGLE_SCOPES = f"openid email {CALENDAR_EVENTS} https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+# The provider's way of saying "this refresh token is dead", as opposed to "Squire is misconfigured".
+DEAD_REFRESH = {"invalid_grant", "bad_refresh_token"}
+INVALID_STATE = "this sign-in attempt is invalid or has expired; start again from your dashboard"
+Short = Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class Complete(Strict):
+    code: str = Field(min_length=1, max_length=2048)
+    state: str = Field(min_length=1, max_length=256)
+
+
+class ConnectionSettings(Strict):
+    resources: list[Short] = Field(max_length=500)
+    policies: dict[Short, Annotated[dict[Short, Literal["off", "ask", "auto"]], Field(max_length=500)]] = Field(max_length=20)
+
+
+class Decision(Strict):
+    decision: Literal["approve", "deny"]
+
+
+class Refresh(Strict):
+    provider: Provider
+    refresh_token: str = Field(min_length=1, max_length=4096)
+
+
+def own_tenant(account, session) -> Tenant:
+    """The caller's own private agent, or 409. The only tenant a customer route ever addresses."""
+    tenant = session.get(Tenant, account.tenant_id) if account.tenant_id else None
+    runtime = session.get(PilotRuntime, account.tenant_id) if tenant else None
+    # Same readiness rule as the dashboard's setup_state == "ready", plus: pilot dm runtimes only.
+    if (runtime is None or runtime.kind != "dm" or not runtime.ready or account.state == "paused"
+            or tenant.status not in {TenantStatus.RUNNING, TenantStatus.SLEEPING}
+            or not tenant.dek_set or not tenant.internal_url):
+        raise HTTPException(409, "your Squire is not ready")
+    return tenant
+
+
+def credentials(provider: str) -> tuple[str, str] | None:
+    s = get_settings()
+    pair = ((s.google_oauth_client_id, s.google_oauth_client_secret) if provider == "google_calendar"
+            else (s.github_app_client_id, s.github_app_client_secret))
+    return pair if all(pair) else None
+
+
+def configured(provider: str) -> tuple[str, str]:
+    pair = credentials(provider)
+    # Without the signing key the tokens could not be delivered, so do not start a sign-in at all.
+    if not pair or not get_settings().vault_signing_key:
+        raise HTTPException(503, "this service is not configured")
+    return pair
+
+
+def redirect_uri() -> str:
+    return get_settings().pilot_web_origin.rstrip("/") + "/dashboard"
+
+
+def provider_call(method: str, url: str, **kwargs) -> httpx.Response:
+    try:
+        with httpx.Client(timeout=15) as client:
+            return client.request(method, url, **kwargs)
+    except httpx.HTTPError:
+        # `from None`: keep the request (which may carry a token) out of any chained traceback.
+        raise HTTPException(503, "the service provider is temporarily unavailable") from None
+
+
+def as_json(response: httpx.Response) -> dict:
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def tokens(data: dict) -> dict:
+    expires = data.get("expires_in")
+    return {"access_token": data["access_token"], "refresh_token": data.get("refresh_token"),
+            "expires_at": int(time.time()) + int(expires) if expires else None}
+
+
+def revoke(provider: str, token: str | None) -> bool:
+    """Withdraw a grant at the provider. Never raises: callers have already done their own part."""
+    pair = credentials(provider)
+    if not token or not pair:
+        return False
+    try:
+        if provider == "google_calendar":
+            result = provider_call("POST", "https://oauth2.googleapis.com/revoke", data={"token": token})
+        else:
+            result = provider_call("DELETE", f"https://api.github.com/applications/{pair[0]}/grant", auth=pair,
+                                   json={"access_token": token}, headers={"Accept": "application/vnd.github+json"})
+        return result.status_code < 300
+    except HTTPException:
+        return False
+
+
+@router.post("/connections/{provider}/start")
+def start(provider: Provider, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
+    tenant_id = own_tenant(account, session).id
+    client_id, _ = configured(provider)
+    account_id = account.id
+    limit(session, "oauth-start:" + account_id, 20)
+    state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
+    google = provider == "google_calendar"
+    # Bound to this browser session, account, tenant and provider; only digests of the state are stored.
+    session.add(PilotOAuthAttempt(
+        id=secrets.token_hex(12), state_digest=digest("oauth-state", state),
+        session_digest=digest("session", request.cookies[COOKIE]), account_id=account_id, tenant_id=tenant_id,
+        provider=provider, verifier=verifier if google else "", expires_at=utcnow() + timedelta(minutes=10)))
+    session.commit()
+    query = {"client_id": client_id, "redirect_uri": redirect_uri(), "state": state}
+    if google:
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        query.update({"response_type": "code", "access_type": "offline", "prompt": "consent",
+                      "include_granted_scopes": "false", "scope": GOOGLE_SCOPES,
+                      "code_challenge": challenge, "code_challenge_method": "S256"})
+        return {"authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(query)}
+    return {"authorize_url": "https://github.com/login/oauth/authorize?" + urlencode(query)}
+
+
+@router.post("/connections/{provider}/complete")
+def complete(provider: Provider, body: Complete, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
+    tenant = own_tenant(account, session)
+    client_id, client_secret = configured(provider)
+    account_id, tenant_id = account.id, tenant.id
+    limit(session, "oauth-complete:" + account_id, 30)
+    state_digest = digest("oauth-state", body.state)
+    # One atomic UPDATE both validates every binding and spends the state BEFORE the
+    # exchange, so a state is single use even when the exchange then fails or two tabs race.
+    claimed = session.execute(update(PilotOAuthAttempt).where(
+        PilotOAuthAttempt.state_digest == state_digest,
+        PilotOAuthAttempt.session_digest == digest("session", request.cookies[COOKIE]),
+        PilotOAuthAttempt.account_id == account_id, PilotOAuthAttempt.tenant_id == tenant_id,
+        PilotOAuthAttempt.provider == provider, PilotOAuthAttempt.consumed == False,  # noqa: E712
+        PilotOAuthAttempt.expires_at > utcnow()).values(consumed=True))
+    if not claimed.rowcount:
+        session.rollback()
+        raise HTTPException(400, INVALID_STATE)
+    verifier = session.exec(select(PilotOAuthAttempt).where(PilotOAuthAttempt.state_digest == state_digest)).one().verifier
+    session.commit()
+
+    form = {"client_id": client_id, "client_secret": client_secret, "code": body.code, "redirect_uri": redirect_uri()}
+    if provider == "google_calendar":
+        response = provider_call("POST", GOOGLE_TOKEN_URL, data={**form, "grant_type": "authorization_code", "code_verifier": verifier})
+    else:
+        response = provider_call("POST", GITHUB_TOKEN_URL, data=form, headers={"Accept": "application/json"})
+    data = as_json(response)
+    # GitHub reports a rejected code as 200 + {"error": ...}.
+    if response.status_code >= 400 or not data.get("access_token"):
+        raise HTTPException(409, "the sign-in could not be completed; try connecting again")
+    scopes = str(data.get("scope") or "").replace(",", " ").split()
+    if provider == "google_calendar":
+        # What the customer ACTUALLY granted: Google lets them untick individual permissions.
+        if CALENDAR_EVENTS not in scopes:
+            raise HTTPException(409, "Calendar access was not granted. Connect again and allow Squire to see and edit events.")
+        try:
+            # Unverified decode is acceptable ONLY because this id_token arrived directly from
+            # Google's token endpoint over TLS in this same response; it never passed through a browser.
+            segment = data["id_token"].split(".")[1]
+            identity = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))["email"]
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+            raise HTTPException(409, "the sign-in could not be completed; try connecting again") from None
+    else:
+        user = provider_call("GET", "https://api.github.com/user", headers={
+            "Authorization": "Bearer " + data["access_token"], "Accept": "application/vnd.github+json"})
+        identity = as_json(user).get("login")
+        if user.status_code >= 400 or not identity:
+            raise HTTPException(409, "the sign-in could not be completed; try connecting again")
+    try:
+        VaultClient(tenant).request("PUT", f"/v1/connections/{provider}", {"identity": str(identity)[:200], "scopes": scopes, **tokens(data)})
+    except HTTPException:
+        # The agent never received these tokens; do not leave a live grant that nothing holds.
+        revoke(provider, data["access_token"])
+        raise
+    return {"connected": True}
+
+
+@router.get("/connections")
+def connections(response: Response, account=Depends(current_account), session: Session = Depends(get_session)):
+    response.headers["Cache-Control"] = "no-store"
+    tenant = own_tenant(account, session)
+    slug = get_settings().github_app_slug
+    providers = {"providers": {
+        "google_calendar": {"configured": bool(credentials("google_calendar"))},
+        "github": {"configured": bool(credentials("github")),
+                   "install_url": f"https://github.com/apps/{slug}/installations/new" if slug else None}}}
+    try:
+        state = VaultClient(tenant).request("GET", "/v1/state")
+    except HTTPException:
+        # A sleeping or restarting agent is normal; the dashboard says "unavailable right now" and retries.
+        return {"available": False, **providers}
+    return {**state, "available": True, **providers}
+
+
+@router.post("/connections/{provider}/settings")
+def settings(provider: Provider, body: ConnectionSettings, account=Depends(current_account), session: Session = Depends(get_session)):
+    return VaultClient(own_tenant(account, session)).request("POST", f"/v1/connections/{provider}/settings", body.model_dump())
+
+
+@router.post("/connections/{provider}/disconnect")
+def disconnect(provider: Provider, account=Depends(current_account), session: Session = Depends(get_session)):
+    token = VaultClient(own_tenant(account, session)).request("POST", f"/v1/connections/{provider}/disconnect").get("revoke_token")
+    # Best effort: the vault has already dropped its copy, so a provider outage must not fail the disconnect.
+    return {"disconnected": True, "provider_revoked": revoke(provider, token)}
+
+
+# Three path segments, so it cannot shadow /connections/{provider}/<verb>; distinct from the group /approvals routes.
+@router.post("/connections/approvals/{approval_id}")
+def decide(body: Decision, approval_id: str = Path(pattern=r"^[A-Za-z0-9_-]{1,100}$"),
+           account=Depends(current_account), session: Session = Depends(get_session)):
+    try:
+        return VaultClient(own_tenant(account, session)).request("POST", f"/v1/approvals/{approval_id}", body.model_dump())
+    except HTTPException as exc:
+        if exc.status_code in {404, 409}:
+            raise HTTPException(exc.status_code, "this request was already decided, cancelled or has expired") from None
+        raise
+
+
+@router.post("/runtime/{runtime_id}/oauth/refresh")
+def refresh(runtime_id: str, body: Refresh, request: Request, session: Session = Depends(get_session)):
+    """Called by a tenant's vault: adds Squire's client secret so the tenant never holds it."""
+    runtime = require_runtime(request, session, runtime_id)
+    if runtime.kind != "dm":
+        raise HTTPException(403, "groups cannot connect private services")
+    pair = credentials(body.provider)
+    if not pair:
+        raise HTTPException(503, "this service is not configured")
+    limit(session, "oauth-refresh:" + runtime_id, 120)
+    form = {"client_id": pair[0], "client_secret": pair[1], "grant_type": "refresh_token", "refresh_token": body.refresh_token}
+    url = GOOGLE_TOKEN_URL if body.provider == "google_calendar" else GITHUB_TOKEN_URL
+    response = provider_call("POST", url, data=form, headers={"Accept": "application/json"})
+    data = as_json(response)
+    if data.get("error") in DEAD_REFRESH:
+        raise HTTPException(409, "the provider rejected this connection; reconnect required")
+    if response.status_code >= 400 or not data.get("access_token"):
+        # Anything else (bad client secret, provider outage) is ours to fix, not a reason to make customers reconnect.
+        raise HTTPException(503, "the service provider is temporarily unavailable")
+    return tokens(data)

@@ -41,7 +41,7 @@ FORBIDDEN_COLUMN_SUBSTRINGS = [
 # counters and gauges -- and note that the fleet metrics are named `updates_*`, not
 # `messages_*`, both because Telegram calls them updates and because the forbidden
 # substring below must keep meaning what it says.
-ALLOWED_TABLES = {"tenant", "bot", "provisionjob", "heartbeat", "waitlist"} | {"pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotownershipclaim", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension"}
+ALLOWED_TABLES = {"tenant", "bot", "provisionjob", "heartbeat", "waitlist"} | {"pilotaccount", "pilotauthchallenge", "pilotsession", "pilotinvitation", "pilotownershipclaim", "pilotcapacity", "pilotadmission", "pilotruntime", "pilotentitlement", "pilotturn", "pilotoperation", "pilotratebucket", "pilotschemarevision", "pilotextension", "pilotoauthattempt"}
 
 
 def test_only_expected_tables_exist():
@@ -204,6 +204,9 @@ EXPECTED_COLUMNS.update({
     "pilotoperation": set("id account_id kind reference state attempts next_attempt_at lease_until lease_generation last_code created_at".split()),
     "pilotratebucket": {"id", "hits", "expires_at"},
     "pilotschemarevision": {"id", "applied_at"},
+    # One provider sign-in round trip: digests, opaque ids and a PKCE verifier only.
+    # The provider's code and tokens pass through memory and are never columns here.
+    "pilotoauthattempt": set("id state_digest session_digest account_id tenant_id provider verifier expires_at consumed created_at".split()),
     "pilotextension": set("id tenant_id operator_label reason_code previous_expires_at expires_at previous_budget_cents budget_cents state created_at applied_at".split()),
 })
 

@@ -127,6 +127,21 @@ class PilotRateBucket(SQLModel, table=True):
     expires_at: datetime = Field(sa_type=DateTime(timezone=True))
 
 
+class PilotOAuthAttempt(SQLModel, table=True):
+    """One browser round trip to a provider's consent page. No code or token columns."""
+    id: str = Field(primary_key=True)
+    state_digest: str = Field(unique=True, index=True)
+    session_digest: str
+    account_id: str = Field(foreign_key="pilotaccount.id", index=True)
+    tenant_id: str
+    provider: str
+    # PKCE verifier. Useless without the provider's one-time code AND our client secret.
+    verifier: str = ""
+    expires_at: datetime = Field(sa_type=DateTime(timezone=True))
+    consumed: bool = False
+    created_at: datetime = Field(default_factory=utcnow, sa_type=DateTime(timezone=True))
+
+
 class PilotSchemaRevision(SQLModel, table=True):
     id: int = Field(primary_key=True)
     applied_at: datetime = Field(default_factory=utcnow, sa_type=DateTime(timezone=True))
