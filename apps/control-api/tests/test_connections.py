@@ -110,6 +110,10 @@ def test_start_requires_session_csrf_origin_and_a_ready_agent(conn):
     assert (url.netloc, url.path) == ("github.com", "/apps/squire-test/installations/new")
     assert set(query) == {"state"} and len(query["state"]) >= 32
     assert begin(conn, "google_calendar", install=True)[0].netloc == "accounts.google.com"
+    # Without a configured app slug there is no install screen to send anyone to.
+    get_settings().github_app_slug = ""
+    assert begin(conn, "github", install=True)[0].path == "/login/oauth/authorize"
+    get_settings().github_app_slug = "squire-test"
 
 
 def test_unconfigured_provider_is_reported_not_started(conn, monkeypatch):

@@ -161,8 +161,9 @@ def start(provider: Provider, body: Start, request: Request, account=Depends(cur
         return {"authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(query)}
     slug = get_settings().github_app_slug
     if body.install and slug:
-        # GitHub carries this state through the install and the sign-in that follows it. If it
-        # ever comes back without it, the dashboard discards that code and starts a plain sign-in.
+        # GitHub accepts a state here but does not document returning it after the sign-in that
+        # follows an install. If it comes back without it, the dashboard discards that code and
+        # starts a plain sign-in.
         return {"authorize_url": f"https://github.com/apps/{slug}/installations/new?" + urlencode({"state": state})}
     return {"authorize_url": "https://github.com/login/oauth/authorize?" + urlencode(query)}
 

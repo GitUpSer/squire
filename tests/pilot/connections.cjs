@@ -55,7 +55,15 @@ module.exports = async function connectionsChecks(page, web, note) {
 
   assert.deepEqual(sent('/github/start').map(call => call.body), [{install: true}], 'a first GitHub connection begins at the install screen');
   // GitHub's install screen returning a code without our state: the code is never completed; a plain sign-in starts instead.
+  // A link carrying a code into a tab that did not itself start at the install screen (here: one
+  // that began a plain sign-in) must never start a sign-in of its own.
   await page.evaluate(() => sessionStorage.setItem('squire-oauth-provider', 'github'));
+  await page.goto(web + '/dashboard?code=planted-code&installation_id=1&setup_action=install');
+  await page.getByText('GitHub was not connected because the request was not approved.').waitFor();
+  assert.equal(page.url(), web + '/dashboard');
+  assert.equal(sent('/github/start').length, 1, 'a planted link never starts a sign-in');
+  assert.equal(sent('/github/complete').length, 0);
+  await page.evaluate(() => { sessionStorage.setItem('squire-oauth-provider', 'github'); sessionStorage.setItem('squire-oauth-install', '1'); });
   await page.goto(web + '/dashboard?code=unbound-code&installation_id=1&setup_action=install');
   await page.getByText('Unexpected sign-in address. Nothing was connected.').waitFor();
   assert.equal(page.url(), web + '/dashboard');

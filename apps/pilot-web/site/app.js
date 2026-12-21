@@ -13,8 +13,10 @@ const returned = new URLSearchParams(location.search);
 let oauthReturn = null;
 if (dashboardRoute && (returned.has('code') || returned.has('error') || returned.has('setup_action'))) {
   const provider = sessionStorage.getItem('squire-oauth-provider');
-  sessionStorage.removeItem('squire-oauth-provider');
-  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error'), setup: returned.get('setup_action')};
+  // Set only by this tab's own click on the install-screen button; see finishOAuth.
+  const viaInstall = sessionStorage.getItem('squire-oauth-install') === '1';
+  sessionStorage.removeItem('squire-oauth-provider'); sessionStorage.removeItem('squire-oauth-install');
+  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error'), setup: returned.get('setup_action'), viaInstall};
   history.replaceState(null, '', location.pathname);
 }
 if (dashboardRoute) {
@@ -145,6 +147,7 @@ async function startConnection(provider, install = false) {
   if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. Nothing was connected.');
   // The provider's redirect does not say which service it was for.
   sessionStorage.setItem('squire-oauth-provider', provider);
+  if (install) sessionStorage.setItem('squire-oauth-install', '1'); else sessionStorage.removeItem('squire-oauth-install');
   location.assign(authorize_url);
 }
 async function endConnection(provider) {
@@ -183,10 +186,10 @@ async function finishOAuth() {
   const back = oauthReturn; oauthReturn = null;
   if (!back || !Object.hasOwn(SERVICES, back.provider) || !account?.tenant_id) return;
   const name = SERVICES[back.provider].name, find = data => (data.connections || []).find(item => item.provider === back.provider);
-  if (back.provider === 'github' && !back.declined && !back.state && (back.code || back.setup)) {
-    // Back from GitHub's install screen without our state: a code we cannot tie to this session is
-    // never used. An organization owner still has to approve a request; otherwise sign in normally.
-    if (back.setup === 'request') { notice('Your request to install Squire was sent to the organization’s owners. Connect GitHub again once they approve it.'); return; }
+  if (back.viaInstall && !back.declined && !(back.code && back.state) && (back.code || back.setup)) {
+    // Back from GitHub's install screen without a code we can tie to this session (GitHub may not
+    // return our state, or may skip its sign-in). Such a code is never used: sign in normally instead.
+    // Only after this tab's own click on the install button, so a crafted link cannot start a sign-in.
     await startConnection('github');
     return;
   }
@@ -280,7 +283,7 @@ function serviceCard(provider, data) {
   if (!data.available) status.textContent = 'Unavailable right now.';
   else if (!connection && !info.configured) status.textContent = 'Not available yet.';
   else if (!connection && provider === 'github') {
-    status.textContent = 'Not connected. On GitHub you choose the account and the repositories your Squire may see.';
+    status.textContent = 'Not connected. On GitHub you choose the account and the repositories your Squire may see. If GitHub shows Squire’s settings instead of bringing you back here, return to this page and use the second button.';
     card.append(liveButton('Connect GitHub', 'secondary', () => startConnection(provider, true)), liveButton('Squire is already installed on my GitHub', 'quiet', () => startConnection(provider)));
   }
   else if (!connection) { status.textContent = 'Not connected.'; card.append(connect('Connect ' + service.name)); }
