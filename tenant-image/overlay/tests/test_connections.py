@@ -63,3 +63,9 @@ def test_vault_down_is_a_clear_result_not_an_exception(scope,monkeypatch):
     for name,args in (("squire_calendar",{"action":"list"}),("squire_github",{"action":"read","repo":"acme/app","kind":"issues"}),("squire_action_status",{"approval_id":"ab"*16})):
         result=json.loads(ctx.tools[name][2](args))
         assert result["status"]=="unavailable" and "not available" in result["message"]
+
+
+def test_actual_hermes_offers_the_connection_tools_to_the_private_agent(hermes,scope):
+    # Registering a tool is not enough: Hermes must also switch its toolset on for this platform.
+    from hermes_cli.tools_config import _get_platform_tools
+    assert "squire-connections" in _get_platform_tools({},"squire")

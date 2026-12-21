@@ -7,6 +7,10 @@ POLICY = """Squire WhatsApp pilot facts: this pilot supports 20 initial customer
 def context(**kwargs):
     founder=os.environ.get("SQUIRE_RESTORED_HOME")=="true"
     identity=(" This is the imported founder's private agent: preserve established identity and preferences; do not restart onboarding or describe the founder as a 72-hour trial customer. Founder private access has no trial expiry. Approved group model funding is separate from the founder's existing private provider credentials." if founder else " For a new private customer, help with their actual request immediately; ask their preferred name or timezone only when useful. Do not force provider connection or a setup questionnaire before useful work.")
+    # Only the private agent has the connections tools; groups never reach an owner's accounts.
+    if os.environ.get("SQUIRE_RUNTIME_KIND")=="dm":
+        from .connections import GUIDE
+        identity+=GUIDE
     return {"context":POLICY+identity}
 
 
