@@ -69,6 +69,13 @@ class Refresh(Strict):
     refresh_token: str = Field(min_length=1, max_length=4096)
 
 
+# What a code token may do in its one repository. The three read-only entries let the agent
+# see whether tests passed before it merges; without them GitHub answers 403 for check runs,
+# commit statuses and workflow runs. The GitHub App itself must hold every permission listed
+# here, and each installed account must have accepted it, or GitHub refuses to mint the token.
+CODE_PERMISSIONS = {"contents": "write", "pull_requests": "write", "checks": "read", "statuses": "read", "actions": "read"}
+
+
 class Scoped(Strict):
     access_token: str = Field(min_length=1, max_length=4096)
     # Exactly one owner/name: the two halves go to GitHub as `target` and `repositories`.
@@ -373,7 +380,7 @@ def scoped(runtime_id: str, body: Scoped, request: Request, session: Session = D
     response = provider_call("POST", f"https://api.github.com/applications/{pair[0]}/token/scoped", auth=pair,
                              headers={"Accept": "application/vnd.github+json"},
                              json={"access_token": body.access_token, "target": owner, "repositories": [name],
-                                   "permissions": {"contents": "write", "pull_requests": "write"}})
+                                   "permissions": CODE_PERMISSIONS})
     token = as_json(response).get("token")
     if response.status_code < 300 and token and isinstance(token, str):
         return {"token": token}
