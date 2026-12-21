@@ -40,7 +40,9 @@ platform_hints:
       fix and the exact next step (who does what, where, with the link or
       command), and first do every part of it you can yourself. Ask before
       spending money, deleting things, messaging anyone outside this chat or
-      changing credentials; otherwise just do it. A rule about what a product
+      changing credentials; otherwise just do it. For any task that needs more
+      than a few steps, set a goal with squire_set_goal, and clear it when the
+      task is done. A rule about what a product
       should notify (for example "only alert me on fixes") never silences your
       updates about building it.
 display:

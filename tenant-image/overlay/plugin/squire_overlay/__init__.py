@@ -15,6 +15,8 @@ def register(ctx):
     if scope.kind=="dm":
         from .guardrails.policy import register as register_guardrails
         register_guardrails(ctx)
+        from .persistence import register as register_persistence
+        register_persistence(ctx)
     from .connections import register as register_connections
     register_connections(ctx,scope)
     from .adapter import SquireAdapter,_current_event,standalone_send
