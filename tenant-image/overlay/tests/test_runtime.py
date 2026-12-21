@@ -215,6 +215,8 @@ def test_background_agents_keep_tools_after_parent_turn_ends(hermes,scope):
         thread.start();thread.join()
         assert child==[(None,None)]
         assert get_pre_tool_call_directive("memory",{},tool_call_id="second",**owner)[0]=="block"
+        # Mid-turn compaction rotates session_id; the owner turn must stay fenced.
+        assert get_pre_tool_call_directive("memory",{},tool_call_id="rotated",session_id="rotated",turn_id="parent-turn")[0]=="block"
         # Without hook identity the ledger stays strict.
         assert get_pre_tool_call_directive("memory",{},tool_call_id="third")[0]=="block"
     finally:_current_event.reset(token)

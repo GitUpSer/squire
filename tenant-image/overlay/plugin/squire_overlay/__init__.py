@@ -36,11 +36,14 @@ def register(ctx):
 
     def ledger_event_id(kwargs):
         # Delegates, async delegations and cron inherit a copy of the context, so they see the parent's
-        # event after its turn ends. The first ledgered (session_id, turn_id) owns the event; other
-        # callers are detached background work and skip the ledger (no crash dedupe for them).
+        # event after its turn ends. The first ledgered turn_id owns the event; other callers are
+        # detached background work and skip the ledger (no crash dedupe for them). turn_id alone, because
+        # mid-turn compaction rotates session_id but keeps turn_id (which already embeds a uuid).
+        # shortcut: execute_code RPC calls carry no turn_id, so a background agent's execute_code stays
+        # on the strict path and is still vetoed after the parent turn ends; give RPC calls an identity if that bites.
         event=_current_event.get();active=current_event_id()
-        caller=(kwargs.get("session_id"),kwargs.get("turn_id"))
-        if not active or not any(caller):return active  # no hook identity: keep the strict ledger
+        caller=kwargs.get("turn_id")
+        if not active or not caller:return active  # no hook identity: keep the strict ledger
         # metadata is shared by reference across copied contexts; dict.setdefault is atomic under the GIL.
         return active if event.metadata.setdefault("squire_owner",caller)==caller else None
 
