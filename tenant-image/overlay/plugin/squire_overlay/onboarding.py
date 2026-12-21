@@ -11,11 +11,6 @@ def section():
     return POLICY+identity
 
 
-def context(**kwargs):
-    # shortcut: nothing per-turn remains; drop this and its pre_llm_call registration in __init__ once the concurrent Phase 0 edit there lands.
-    return None
-
-
 def prepare(home,atomic):
     # Replace only the pilot's image-owned concierge guidance. Founder's own
     # identity/SOUL and other explicitly promoted skills are left intact.
