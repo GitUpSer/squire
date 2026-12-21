@@ -34,6 +34,16 @@ def register(ctx):
         event=_current_event.get()
         return event.metadata.get("squire_event_id") if event else None
 
+    def ledger_event_id(kwargs):
+        # Delegates, async delegations and cron inherit a copy of the context, so they see the parent's
+        # event after its turn ends. The first ledgered (session_id, turn_id) owns the event; other
+        # callers are detached background work and skip the ledger (no crash dedupe for them).
+        event=_current_event.get();active=current_event_id()
+        caller=(kwargs.get("session_id"),kwargs.get("turn_id"))
+        if not active or not any(caller):return active  # no hook identity: keep the strict ledger
+        # metadata is shared by reference across copied contexts; dict.setdefault is atomic under the GIL.
+        return active if event.metadata.setdefault("squire_owner",caller)==caller else None
+
     def pre_tool(tool_name,args=None,tool_call_id="",**kwargs):
         active=current_event_id()
         if active and active.startswith("approval:"):
@@ -46,6 +56,7 @@ def register(ctx):
                 return {"action":"block","message":"Current approval could not be verified; no private action is authorized."}
         if scope.kind=="group" and tool_name not in GROUP_TOOLS:
             return {"action":"block","message":"This group agent cannot access private accounts, files, browsers, shells or external destinations. Request an owner-approved private action instead."}
+        active=ledger_event_id(kwargs)
         if active:
             try:allowed=store.tool_start(tool_name,args or {},tool_call_id,event_id=active)
             except Exception:
@@ -55,7 +66,7 @@ def register(ctx):
             if not allowed:
                 return {"action":"block","message":"This tool operation was already attempted or its turn has ended."}
     def post_tool(tool_name,args=None,tool_call_id="",**kwargs):
-        active=current_event_id()
+        active=ledger_event_id(kwargs)
         if active:store.tool_finish(tool_name,args or {},tool_call_id,event_id=active)
     ctx.register_hook("pre_tool_call",pre_tool)
     ctx.register_hook("post_tool_call",post_tool)

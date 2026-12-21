@@ -24,3 +24,4 @@ squire-008-single-gateway-owner	hermes_cli/container_boot.py	SQUIRE_SINGLE_GATEW
 squire-turn-worker-outcome	gateway/run_turn.py	record_worker_outcome	required
 squire-009-turn-completion-reason	gateway/platforms/base.py	event._gateway_completion_reason	required
 squire-009-durable-dispatch-gate	gateway/platforms/base.py	allow_dispatch(event, background=True)	required
+squire-010-compression-fallback-route	agent/context_compressor.py	call_kwargs.update(provider="auto", model=self.model)	required
