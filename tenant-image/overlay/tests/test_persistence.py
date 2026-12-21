@@ -89,25 +89,43 @@ async def test_internal_notices_keep_the_agent_talking_and_working(hermes,scope,
     assert seen[2]==absorb  # an owner's own message is never rewritten
 
 
-def test_owner_message_goes_before_a_goal_continuation(hermes,scope,monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command,resumes",[("/goal status",True),("/goal pause",False)])
+async def test_owner_message_goes_before_a_goal_continuation(hermes,scope,monkeypatch,command,resumes):
     from gateway.config import PlatformConfig
     from gateway.platforms.base import BasePlatformAdapter
     from gateway.platforms.event import MessageEvent
+    from hermes_cli.goals import GoalManager
     from squire_overlay.adapter import SquireAdapter
     from test_runtime import event
-    spawned=[]
+    spawned=[];seen=[]
     monkeypatch.setattr(BasePlatformAdapter,"_spawn_drain_task",lambda self,pending,key:spawned.append(pending.text))
     adapter=SquireAdapter(PlatformConfig())
+    adapter.gateway_runner=types.SimpleNamespace(session_store=types.SimpleNamespace(peek_session_id=lambda key:"sess-1"))
+    monkeypatch.setattr(adapter.broker,"flush",lambda store:False)
+    GoalManager("sess-1").set("Ship it")
+    async def handler(message):
+        # A command answers without an agent turn, so no judge re-queues the continuation.
+        seen.append(message.text)
+        if message.text=="/goal pause":GoalManager("sess-1").pause()
+        return "ok"
+    adapter.set_message_handler(handler)
     source=adapter.build_source(chat_id=scope.conversation_id,chat_type="dm")
-    continuation=MessageEvent(text="[Continuing toward your standing goal]\nGoal: x",source=source)
+    continuation=MessageEvent(text="[Continuing toward your standing goal]\nGoal: Ship it",source=source)
     background=MessageEvent(text="[ASYNC DELEGATION COMPLETE — d1]",source=source,internal=True)
+    check_in=event(scope);check_in["payload"]["text"]=command
+    adapter.store.accept([check_in],scope)
     adapter._spawn_drain_task(continuation,"k");adapter._spawn_drain_task(background,"k")
-    assert spawned==[continuation.text,background.text]
-    adapter.store.accept([event(scope)],scope)
-    # The owner's check-in is waiting: the continuation yields (the judge re-queues it after that
-    # turn), while a background result is never dropped.
-    adapter._spawn_drain_task(continuation,"k");adapter._spawn_drain_task(background,"k")
-    assert spawned==[continuation.text,background.text,background.text]
+    assert spawned==[background.text]  # a background result is never held back
+    await adapter.connect()
+    try:
+        for _ in range(60):
+            if seen and (spawned[1:] or not resumes):await asyncio.sleep(.3);break
+            await asyncio.sleep(.05)
+    finally:await adapter.disconnect()
+    assert seen==[command]
+    assert spawned==[background.text]+([continuation.text] if resumes else [])
+    assert adapter._parked_goal is None
 
 
 @pytest.mark.asyncio

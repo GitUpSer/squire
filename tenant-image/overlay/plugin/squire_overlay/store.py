@@ -190,9 +190,6 @@ class Store:
                     return event
         return None
 
-    def has_pending(self):
-        with self.db() as db:return db.execute("SELECT 1 FROM inbox WHERE state='pending' LIMIT 1").fetchone() is not None
-
     def cancel(self,event_id):
         with self.db() as db:db.execute("UPDATE inbox SET state='cancelled',finished=? WHERE event_id=?",(time.time(),event_id))
 

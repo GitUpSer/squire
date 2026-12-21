@@ -85,7 +85,7 @@ class SquireAdapter(BasePlatformAdapter):
         config.extra["thread_sessions_per_user"]=False
         super().__init__(config,Platform("squire"))
         self.scope=RuntimeConfig.from_env();self.store=Store(self.scope.database);self.broker=Broker(self.scope)
-        self._tasks=[];self._completion=None;self._send_counts={};self.last_heard=time.monotonic()
+        self._tasks=[];self._completion=None;self._send_counts={};self.last_heard=time.monotonic();self._parked_goal=None
 
     async def connect(self,*,is_reconnect=False):
         if self._running:return True
@@ -159,11 +159,18 @@ class SquireAdapter(BasePlatformAdapter):
 
     def _spawn_drain_task(self,pending_event,session_key):
         # Upstream queues a goal continuation ahead of user messages, but the owner's messages wait in
-        # the durable inbox until this session is idle. Let them go first; the goal judge runs again
-        # after their turn and re-queues the continuation.
+        # the durable inbox until this session is idle. Park it; the inbox loop resumes it once the
+        # inbox is empty, and a newer continuation (the judge after the owner's turn) replaces it.
         if ((pending_event.text or "").startswith(_GOAL_CONTINUATION) and not pending_event.internal
-                and "squire_event_id" not in pending_event.metadata and self.store.has_pending()):return
+                and "squire_event_id" not in pending_event.metadata):
+            self._parked_goal=(pending_event,session_key);return
         super()._spawn_drain_task(pending_event,session_key)
+
+    def _goal_active(self,session_key):
+        # The owner may have run /goal clear or /goal pause (a command, no judge) while it was parked.
+        from hermes_cli.goals import GoalManager
+        session_id=self.gateway_runner.session_store.peek_session_id(session_key)
+        return bool(session_id) and GoalManager(session_id).is_active()
 
     async def _dispatch_inline_reply(self,event,*,log_cmd=None):
         token=_current_event.set(event if self.owns_durable_event(event) else None)
@@ -187,7 +194,13 @@ class SquireAdapter(BasePlatformAdapter):
                 for key in busy:await self._pump_control(key)
                 await asyncio.sleep(.25);continue
             envelope=await self._persist(self.store.claim)
-            if not envelope:await asyncio.sleep(.25);continue
+            if not envelope:
+                if self._parked_goal:
+                    parked,self._parked_goal=self._parked_goal,None
+                    try:
+                        if await asyncio.to_thread(self._goal_active,parked[1]):super()._spawn_drain_task(*parked)
+                    except Exception:log.warning("Squire could not resume the standing goal",exc_info=True)
+                await asyncio.sleep(.25);continue
             try:
                 if expired(envelope["payload"].get("expires_at",0)):
                     await self._persist(self.store.cancel,envelope["event_id"]);continue
