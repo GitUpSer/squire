@@ -1,6 +1,6 @@
 import json
 import yaml
-from squire_overlay.onboarding import context
+from squire_overlay.onboarding import section
 
 
 def test_pilot_bootstrap_replaces_obsolete_sales_facts_and_hook(scope):
@@ -16,22 +16,36 @@ def test_pilot_bootstrap_replaces_obsolete_sales_facts_and_hook(scope):
     assert json.loads((scope.home/'.squire/concierge-state.json').read_text())['state']=='complete'
 
 
+def test_bootstrap_drops_only_the_verbatim_stop_early_sentence(scope):
+    from squire_overlay.bootstrap import prepare,STOP_EARLY
+    soul=scope.home/'SOUL.md'
+    soul.write_text('## Judgement\n\n'+STOP_EARLY+'Admit mistakes.\n')
+    prepare()
+    assert soul.read_text()=='## Judgement\n\nAdmit mistakes.\n'
+    assert yaml.safe_load((scope.home/'config.yaml').read_text())['agent']['gateway_timeout']==1800
+    customised='When a task is bigger than one message, do the first useful chunk and report back to me.\n'
+    soul.write_text(customised);prepare()
+    assert soul.read_text()==customised
+
+
 def test_founder_policy_preserves_nontrial_identity(monkeypatch):
     monkeypatch.setenv('SQUIRE_RESTORED_HOME','true')
-    assert 'no trial expiry' in context()['context']
-    assert 'do not restart onboarding' in context()['context']
+    assert 'no trial expiry' in section()
+    assert 'do not restart onboarding' in section()
 
 
-def test_only_the_private_agent_is_told_how_to_connect_services(monkeypatch):
-    monkeypatch.setenv('SQUIRE_RUNTIME_KIND','dm')
-    told=context()['context']
-    assert 'https://app.thesquire.co/dashboard' in told and 'Connected services' in told
-    assert 'Google Calendar' in told and 'GitHub' in told and 'Ask me first' in told
-    monkeypatch.setenv('SQUIRE_RUNTIME_KIND','group')
-    assert 'Connected services' not in context()['context']
-
-
-def test_actual_hermes_plugin_delivers_pilot_policy(hermes,scope):
+def test_actual_hermes_puts_policy_and_rules_in_the_cached_system_prompt(hermes,scope):
     from hermes_cli.lifecycle import invoke_hook
-    results=invoke_hook('pre_llm_call',platform='squire',session_id='owner-session',user_message='How much does it cost?')
-    assert any(isinstance(item,dict) and 'no published paid pilot subscription' in item.get('context','') for item in results)
+    from hermes_cli.plugins import render_system_prompt_sections
+    sections={item.id:item.content for item in render_system_prompt_sections({})}
+    assert 'no published paid pilot subscription' in sections['squire-pilot']
+    assert 'Connected services' in sections['squire-connections']
+    # Nothing static is appended to each user message any more.
+    assert not any(invoke_hook('pre_llm_call',platform='squire',session_id='owner-session',user_message='How much does it cost?'))
+    from hermes_cli.config import load_config
+    from agent.system_prompt import _resolve_platform_hint
+    config=load_config()
+    agent=type('Agent',(),{'_platform_hint_overrides':config['platform_hints']})()
+    assert 'Finish the whole task' in _resolve_platform_hint(agent,'squire','base')
+    assert config['agent']['intent_ack_continuation'] is True and config['agent']['budget_warning_ratio']==0.8
+    assert config['agent']['gateway_notify_interval']==120

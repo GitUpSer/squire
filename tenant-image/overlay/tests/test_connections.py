@@ -6,7 +6,8 @@ from squire_overlay import connections
 
 
 class Ctx:
-    def __init__(self):self.tools={}
+    def __init__(self):self.tools={};self.sections={}
+    def register_system_prompt_section(self,id,content):self.sections[id]=content
     def register_tool(self,name,toolset,schema,handler,**kwargs):self.tools[name]=(toolset,schema,handler)
 
 
@@ -34,6 +35,9 @@ def test_connection_tools_are_private_runtime_only(scope,monkeypatch,kind,expect
     from squire_overlay.config import RuntimeConfig
     ctx=Ctx();connections.register(ctx,RuntimeConfig.from_env())
     assert set(ctx.tools)==expected
+    # Only the private agent is told how to connect services; both get the pilot facts.
+    assert set(ctx.sections)=={"squire-pilot"}|({"squire-connections"} if expected else set())
+    assert "Connected services" not in ctx.sections["squire-pilot"]
     for toolset,schema,_ in ctx.tools.values():
         assert toolset=="squire-connections" and "https://app.thesquire.co/dashboard" in schema["description"]
         assert "squire_action_status" in schema["description"] and "decided by the owner" in schema["description"]
