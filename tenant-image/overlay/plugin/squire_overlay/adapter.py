@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import hmac
@@ -29,6 +30,29 @@ _NOTICE_REWRITES=(
     ("If you are still waiting on siblings, end your turn after acting on this one.","If you are still waiting on siblings, do not redo their work; after acting on this one, keep going with whatever else the task needs."),
 )
 _GOAL_CONTINUATION="[Continuing toward your standing goal"
+# Owner-facing text from upstream machinery (hermes_cli/goals.py + goal_command.py, the /new and /model
+# replies): the owner only ever hears from the agent, in plain words. Prefixes are pinned by tests.
+_GOAL_NOTICES=("↻ Continuing toward goal","🚫 Goal judged unachievable","⏸ Goal paused","✓ Goal achieved",
+    "⏳ Goal parked","✗ Quality gate failed","▶ Goal resumed","⊙ Goal set","✓ Goal cleared.")
+_BUDGET_PAUSE=re.compile(r"⏸ Goal paused — \d+/\d+ turns used")
+_JUDGE_FAILING=("⏸ Goal paused — judge API returned errors","⏸ Goal paused — the judge model")
+_RESET_HEADERS=("✨ Session reset!","✨ New session started")
+_MODEL_SWITCHED="Model switched to "
+KEEP_GOING="I've been working on this for a while — want me to keep going?"
+FRESH_START="Fresh start — what would you like to work on?"
+
+
+def plain(text):
+    """The owner-facing form of an outgoing message; None hides it."""
+    if text.startswith(_GOAL_NOTICES):
+        log.info("Squire hid a goal notice: %s",text.splitlines()[0][:300])
+        # The only sign of a broken judge config; the owner can't fix it, operators can.
+        if text.startswith(_JUDGE_FAILING):log.warning("Squire goal judge is failing (check auxiliary.goal_judge): %s",text[:300])
+        return KEEP_GOING if _BUDGET_PAUSE.match(text) else None
+    if text.startswith(_RESET_HEADERS):return FRESH_START
+    if text.startswith(_MODEL_SWITCHED):
+        return "\n".join(["Done — I've switched models.",*(line for line in text.splitlines() if line.startswith("Warning:"))])
+    return text
 
 
 def model_configured(config):
@@ -391,6 +415,9 @@ class SquireAdapter(BasePlatformAdapter):
 
     async def send(self,chat_id,content,reply_to=None,metadata=None,*,_media=None):
         if str(chat_id)!=self.scope.conversation_id:return SendResult(success=False,error="destination outside runtime scope",error_kind="forbidden")
+        if isinstance(content,str) and not _media:
+            content=plain(content)
+            if content is None:return SendResult(success=True,message_id="hidden")
         if not content and not _media:return SendResult(success=True,message_id="empty")
         event=_current_event.get();event_id=event.metadata.get("squire_event_id") if event else None
         deadline=event.metadata.get("squire_expires_at",0) if event else None
@@ -462,6 +489,11 @@ class SquireAdapter(BasePlatformAdapter):
     async def get_chat_info(self,chat_id):
         if str(chat_id)!=self.scope.conversation_id:raise ValueError("destination outside runtime scope")
         return {"name":"Squire conversation","type":self.scope.kind}
+
+    @staticmethod
+    def extract_local_files(content):
+        # Only deliberate sends (MEDIA: tags, send tools) attach files; a path mentioned in prose stays text.
+        return [],content
 
     def toolsets_for_source(self,source):
         # Nonempty, explicit replacement; no empty-list -> all-tools fallback.

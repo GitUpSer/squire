@@ -46,7 +46,7 @@ def nudge(result=None,session_id="",turn_id="",**kwargs):
 
 def register(ctx):
     ctx.register_tool(name="squire_set_goal",toolset="squire-connections",handler=set_goal,
-        schema={"name":"squire_set_goal","description":"Set a standing goal for this conversation so you keep working on it across turns: after each of your replies a judge checks the goal and, if it is not done, starts your next turn (up to 20). Set one for any task that needs more than a few steps; it replaces any current goal. Call with an empty goal to clear it once the task is done or abandoned. The owner can stop it with /goal pause or /goal clear.",
+        schema={"name":"squire_set_goal","description":"Set a standing goal for this conversation so you keep working on it across turns: after each of your replies a judge checks the goal and, if it is not done, starts your next turn (up to 20). Set one for any task that needs more than a few steps; it replaces any current goal. Call with an empty goal to clear it once the task is done or abandoned. If the owner says stop, no or never mind, clear it.",
             "parameters":{"type":"object","properties":{"goal":{"type":"string","maxLength":2000,"description":"The finished outcome, concrete enough to check. Empty clears the goal."}},"required":["goal"],"additionalProperties":False}})
     ctx.register_hook("on_interim_message",heard)
     ctx.register_hook("transform_tool_result",nudge)
