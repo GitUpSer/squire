@@ -16,7 +16,7 @@ module.exports = async function connectionsChecks(page, web, note) {
     if (path === '') return route.fulfill({json: vault});
     if (path === '/google_calendar/start') return route.fulfill({json: {authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture-state'}});
     if (path === '/github/start') return route.fulfill({json: {authorize_url: 'https://github.com.attacker.invalid/login/oauth/authorize'}});
-    if (path === '/google_calendar/complete') { vault.connections = [calendar()]; return route.fulfill({json: {connected: true}}); }
+    if (path === '/google_calendar/complete') { if (vault.connections.length) vault.connections[0].status = 'connected'; else vault.connections = [calendar()]; return route.fulfill({json: {connected: true}}); }
     if (path === '/google_calendar/settings') {
       const connection = vault.connections[0];
       connection.policies = body.policies;
@@ -42,7 +42,10 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.route('https://accounts.google.com/**', route => route.fulfill({status: 302, headers: {location: web + '/dashboard?code=fixture-code&state=fixture-state'}}));
   const sent = path => calls.filter(call => call.path === path);
   // Saves are debounced and asynchronous; wait for the request itself rather than a fixed time.
-  const saved = async count => { for (let i = 0; i < 100 && sent('/google_calendar/settings').length < count; i++) await page.waitForTimeout(100); };
+  const saved = async count => {
+    for (let i = 0; i < 100 && sent('/google_calendar/settings').length < count; i++) await page.waitForTimeout(100);
+    assert.ok(sent('/google_calendar/settings').length >= count, `save ${count} was sent`);
+  };
 
   await page.goto(web + '/dashboard');
   await page.getByRole('heading', {name: 'Connected services'}).waitFor();
@@ -85,6 +88,19 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
   assert.equal(await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Create events').inputValue(), 'ask');
   assert.equal(await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Create events').isVisible(), true, 'open panels survive a refresh');
+
+  // Signing in again must keep what the owner chose, not reset it to "everything allowed".
+  vault.connections[0].status = 'reconnect_required';
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  await page.getByRole('button', {name: 'Reconnect Google Calendar'}).click();
+  await page.locator('#notice', {hasText: 'Google Calendar is connected.'}).waitFor();
+  assert.equal(sent('/google_calendar/complete').length, 2);
+  assert.equal(sent('/google_calendar/settings').length, 2, 'a reconnect sends no settings of its own');
+  // Coming back from the provider reloaded the page, so the panels are folded again.
+  await page.locator('details.permissions > summary').click();
+  await page.locator('fieldset', {hasText: 'Personal'}).locator('summary').click();
+  assert.equal(await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Create events').inputValue(), 'ask');
+  note('reconnecting keeps the owner\'s existing choices');
 
   await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Personal').uncheck();
   await saved(3);

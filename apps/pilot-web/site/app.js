@@ -161,6 +161,23 @@ function saveChoices(provider, choices) {
 }
 // The most a service allows. A first connection, and anything newly ticked, starts here.
 const allowAll = provider => Object.fromEntries(SERVICES[provider].actions.map(([action]) => [action, 'auto']));
+const awaitingDefaults = new Set();
+// Switch on everything for a first connection, once it has something to switch on. True when it did.
+async function applyDefaults(data) {
+  let applied = false;
+  for (const provider of [...awaitingDefaults]) {
+    const connection = (data.connections || []).find(item => item.provider === provider);
+    if (!data.available) continue;
+    // Gone, or the owner already chose something: the defaults no longer apply.
+    if (!connection || connection.resources?.some(resource => resource.selected)) { awaitingDefaults.delete(provider); continue; }
+    const usable = (connection.resources || []).filter(resource => resource.status !== 'access_removed');
+    if (!usable.length) continue;
+    awaitingDefaults.delete(provider);
+    await saveChoices(provider, usable.map(resource => [resource.id, allowAll(provider)]));
+    applied = true;
+  }
+  return applied;
+}
 async function finishOAuth() {
   const back = oauthReturn; oauthReturn = null;
   if (!back || !Object.hasOwn(SERVICES, back.provider) || !account?.tenant_id) return;
@@ -168,14 +185,13 @@ async function finishOAuth() {
   if (back.declined || !back.code || !back.state) { notice(`${name} was not connected because the request was not approved.`); return; }
   // Reconnecting keeps the owner's existing choices; only a first connection gets the defaults.
   // An unreachable vault says nothing either way, so it must not be taken for "never connected".
-  const before = await api('/connections'), had = !before.available || find(before);
+  const before = await api('/connections').catch(() => ({})), had = !before.available || find(before);
   await api(`/connections/${back.provider}/complete`, {code: back.code, state: back.state});
   let opened = false;
   if (!had) {
-    try {
-      const usable = (find(await api('/connections'))?.resources || []).filter(resource => resource.status !== 'access_removed');
-      if (usable.length) { await saveChoices(back.provider, usable.map(resource => [resource.id, allowAll(back.provider)])); opened = true; }
-    } catch { /* the connection itself succeeded; the owner can still choose by hand */ }
+    // Nothing to switch on yet (GitHub app not installed, or the agent did not answer): do it when they appear.
+    awaitingDefaults.add(back.provider);
+    try { opened = await applyDefaults(await api('/connections')); } catch { /* the connection itself succeeded */ }
   }
   notice(opened ? `${name} is connected and your Squire may use all of it. Open Permissions below to limit what it may do.` : `${name} is connected. Open Permissions below to choose what your Squire may use.`);
 }
@@ -192,7 +208,7 @@ function settingsForm(provider, connection, installUrl) {
   const form = panel(provider, `Permissions · ${used} of ${resources.length} ${service.resources} in use`, 'permissions');
   if (provider === 'github') {
     const more = safeLink(installUrl, 'Add repositories or another GitHub account');
-    if (more) { const hint = el('p', 'Your Squire can only see repositories where the Squire app is installed. ', 'hint'); hint.append(more, '. New ones appear here within a few seconds.'); form.append(hint); }
+    if (more) { const hint = el('p', 'Your Squire can only see repositories where the Squire app is installed. ', 'hint'); hint.append(more, '. New ones appear here within a minute.'); form.append(hint); }
   }
   if (!resources.length) { form.append(el('p', `No ${service.resources} are available yet.`, 'hint')); return form; }
   form.append(el('p', `Tick the ${service.resources} your Squire may use. Changes are saved as you make them.`, 'hint'));
@@ -202,6 +218,7 @@ function settingsForm(provider, connection, installUrl) {
   const save = () => {
     // Saves run one after another so an older choice can never land after a newer one.
     queue = queue.then(async () => {
+      if (owner !== account?.account_id) return;
       const sent = collect();
       try {
         await saveChoices(provider, sent);
@@ -212,7 +229,7 @@ function settingsForm(provider, connection, installUrl) {
       } catch (error) {
         if (owner !== account?.account_id) return;
         // Show what is really in force rather than choices that did not save.
-        await loadConnections(provider).catch(() => {});
+        await loadConnections(provider).catch(() => { connectionsDirty = false; renderedCards = ''; });
         notice(`Your ${service.name} choices could not be saved: ${error.message}`, true);
       }
     });
@@ -323,7 +340,7 @@ async function loadConnections(focus) {
   if (!dashboardRoute || !account?.tenant_id || !account.pilot_enabled || account.setup_state !== 'ready') { $('connections').hidden = true; return; }
   const id = refreshId, owner = account.account_id;
   let data;
-  try { data = await api('/connections'); }
+  try { data = await api('/connections'); if (awaitingDefaults.size && await applyDefaults(data)) data = await api('/connections'); }
   catch (error) { if (error.status === 409 && owner === account?.account_id) { $('connections').hidden = true; return; } throw error; }
   // A reload the customer asked for must land even if the timer refresh started meanwhile.
   if (focus ? owner !== account?.account_id : id !== refreshId) return;
@@ -338,7 +355,7 @@ function clearAccountFields() {
   $('fallback-link').removeAttribute('href');
   renderedGroups = renderedCards = renderedActionApprovals = renderedActivity = '';
   // A pending provider return belongs to the session that started it.
-  oauthReturn = null; connectionsDirty = false;
+  oauthReturn = null; connectionsDirty = false; awaitingDefaults.clear();
   for (const id of ['connections', 'action-approvals', 'activity']) $(id).hidden = true;
   for (const id of ['connection-cards', 'action-approval-list', 'activity-list', 'connections-status']) $(id).replaceChildren();
 }
