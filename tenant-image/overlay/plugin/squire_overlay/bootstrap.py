@@ -6,6 +6,9 @@ import tempfile
 import yaml
 from .config import RuntimeConfig
 
+# Retired SOUL.md sentence that told the agent to stop after the first chunk of a big task.
+STOP_EARLY="When a task is bigger than one message, do the first useful chunk and report\nback, rather than planning at them.\n\n"
+
 
 def atomic(path,text):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
@@ -59,6 +62,12 @@ def prepare():
     # A pinned local base snapshot keeps voice input keyless and offline.
     cfg.setdefault("stt",{}).update({"enabled":True,"provider":"local"})
     cfg["stt"].setdefault("local",{}).update({"model":"/opt/squire/stt/base","device":"cpu","compute_type":"int8"})
+    if scope.kind=="dm":
+        # Upstream default; the old template's 600s idle limit cut long private tasks short.
+        cfg["agent"]={**(cfg.get("agent") if isinstance(cfg.get("agent"),dict) else {}),"gateway_timeout":1800}
+        soul=home/"SOUL.md"
+        # Only the verbatim template sentence; customised identities are never rewritten.
+        if soul.is_file() and STOP_EARLY in (text:=soul.read_text()):atomic(soul,text.replace(STOP_EARLY,"",1))
     from .onboarding import prepare as prepare_onboarding
     prepare_onboarding(home,atomic)
     # Pilot onboarding is supplied by the supported plugin hook. Remove the

@@ -59,9 +59,9 @@ agent:
   # request is not thinking, it is stuck — and on the trial key it is also
   # expensive. Cap it well below the point where the user has given up.
   max_turns: 120
-  # 30 min of *inactivity* (upstream default) is far too long to leave someone
-  # staring at a chat. 10 minutes is still generous for a long tool loop.
-  gateway_timeout: 600
+  # Idle cutoff. Private runtimes get 1800 from squire_overlay bootstrap on every boot
+  # (long builds with background helpers need it); groups get 300.
+  gateway_timeout: 1800
 
 # --- Telegram --------------------------------------------------------------
 # The bot token, webhook URL, secret and allowlist all arrive as environment

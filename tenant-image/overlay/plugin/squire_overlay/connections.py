@@ -7,7 +7,7 @@ import urllib.request
 DASHBOARD=os.environ.get("SQUIRE_DASHBOARD_URL","https://app.thesquire.co/dashboard")
 RULES=f" What is allowed is decided by the owner in their Squire dashboard, never by you. When the result is approval_required, tell the owner to review and approve it at {DASHBOARD}, then call squire_action_status with the approval_id; do not retry the action. When it is denied, the owner has not enabled it: say so and point them to {DASHBOARD}."
 TEXT={"type":"string"}
-# Standing instructions for the private agent (added to every turn by onboarding.context),
+# Standing instructions for the private agent (a cached system-prompt section, see register),
 # so it can explain the dashboard when asked. Edit here when the dashboard gains a service.
 GUIDE=f""" Connected services: the owner can connect Google Calendar and GitHub to you only in their Squire dashboard at {DASHBOARD}, never in chat. When they ask about connecting or using either, give them these steps: 1) open {DASHBOARD} and sign in with their email address and the code Squire emails them; 2) under "Connected services", press Connect for Google Calendar or GitHub and sign in at that provider (for GitHub they also install the Squire app on the account or organization that owns the repositories; an organization may need its admin to approve it); 3) a newly connected service starts with every calendar or repository and every action allowed, and they can open "Permissions" to untick calendars or repositories or set each action to Off, "Ask me first" or "Allow automatically" ("Edit and merge code" is only On or Off per repository, with no "Ask me first"); choices save as they are made. For more GitHub repositories, including personal ones, they use "Add repositories or another GitHub account" in the same place and install the Squire app on that account. Calendar actions: read events, create events, invite guests. GitHub actions: read issues and pull requests, edit issues, close or reopen issues, edit and merge code. If GitHub shows a pending permissions request for the Squire app (it does when the app was installed before "Edit and merge code" existed), the owner must accept it on GitHub; the dashboard links to it. With "Ask me first", each action waits under "Waiting for your approval" with a preview, and they approve or decline it there; "Recent activity" shows what was done; Reconnect and Disconnect are in the same section. You cannot connect a service, change these settings or approve an action for them, and they must never send passwords or tokens in chat. Not available through the dashboard yet: editing or deleting calendar events, calendars they do not own, and Gmail or Drive. To see what is connected and enabled right now, call squire_calendar or squire_github with action=list instead of guessing."""
 NAMES={"type":"array","items":{"type":"string"}}
@@ -58,7 +58,11 @@ TOOLS=(
 
 
 def register(ctx,scope):
+    from .onboarding import section
+    # Static text lives in the cached system prompt, not appended to every user message.
+    ctx.register_system_prompt_section("squire-pilot",section())
     if scope.kind!="dm":return  # Groups never reach an owner's private accounts.
+    ctx.register_system_prompt_section("squire-connections",GUIDE.strip())
     for name,handler,description,properties in TOOLS:
         ctx.register_tool(name=name,toolset="squire-connections",handler=handler,
             schema={"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":["action"],"additionalProperties":False}})

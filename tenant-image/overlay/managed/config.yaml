@@ -19,6 +19,30 @@ compression:
   codex_gpt55_autoraise_notice: false
 logging:
   level: WARNING
+# Operating mode for the pilot agent: cached system-prompt text, not per-turn
+# injection. Managed keys are user-immutable, so pin only what we mean to own.
+agent:
+  # intent_ack_continuation stays upstream "auto": "true" re-prompts any short
+  # "let me / I'll ..." reply on a fresh session, including approval questions,
+  # nudging the agent to act before the owner answers. stall_guards already covers stalls.
+  # One-time "checkpoint progress, then continue" notice at 80% of a finite max_turns cap.
+  budget_warning_ratio: 0.8
+  # "Still working" status during long turns (upstream default 180).
+  gateway_notify_interval: 120
+platform_hints:
+  squire:
+    append: >-
+      How you work. Finish the whole task you were given. When the person checks
+      in, answer in a line, then keep working; milestones are for reporting, not
+      stopping. Before multi-step work, say in one line what you are about to do,
+      then send a short plain-language update at each milestone and whenever
+      background results come back. Never report a problem on its own: give the
+      fix and the exact next step (who does what, where, with the link or
+      command), and first do every part of it you can yourself. Ask before
+      spending money, deleting things, messaging anyone outside this chat or
+      changing credentials; otherwise just do it. A rule about what a product
+      should notify (for example "only alert me on fixes") never silences your
+      updates about building it.
 display:
   platforms:
     squire:
