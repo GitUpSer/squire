@@ -23,7 +23,8 @@ from unittest.mock import AsyncMock, patch
 PATCHES=Path(__file__).resolve().parent
 FILES=("gateway/run.py","gateway/run_turn.py","gateway/run_shutdown.py",
        "plugins/platforms/telegram/adapter.py","agent/anthropic_adapter.py","utils.py",
-       "cron/scheduler_delivery.py","hermes_cli/container_boot.py","gateway/platforms/base.py")
+       "cron/scheduler_delivery.py","hermes_cli/container_boot.py","gateway/platforms/base.py",
+       "agent/context_compressor.py")
 
 
 def tree(root,file):return ast.parse((root/file).read_text())
@@ -218,10 +219,22 @@ def turn_worker_gate(root):
     asyncio.run(exercise())
 
 
+def compression_fallback_gate(root):
+    class Sent(Exception):pass
+    def call_llm(**kwargs):sent.append(kwargs);raise Sent
+    fn=function(root,"agent/context_compressor.py","_call_summary_llm",{"Dict":dict,"Any":object,"time":__import__("time"),
+        "logger":logging.getLogger("test"),"call_llm":call_llm,"_pinned_summary_call_kwargs":dict,"aux_interrupt_protection":suppress})
+    for summary_model,fallen_back,route in (("aux",False,(None,"aux")),("",False,(None,None)),("",True,("auto","main"))):
+        sent=[];agent=types.SimpleNamespace(model="main",provider="openai-codex",base_url="",api_key="",api_mode="",
+            summary_model=summary_model,_summary_model_fallen_back=fallen_back,context_length=1,_record_aux_compression_call=lambda **kw:None)
+        with suppress(Sent):fn(agent,"prompt",0.0)
+        assert (sent[0].get("provider"),sent[0].get("model"))==route,(summary_model,fallen_back,sent[0])
+
+
 def check(root):
     subprocess.run(["bash",str(PATCHES/"verify-markers.sh"),str(root)],check=True)
     for file in FILES:compile((root/file).read_text(),str(root/file),"exec")
-    for fn in (status_gate,shutdown_gate,concierge_gate,telegram_gate,upstream_oauth_gate,single_gateway_owner_gate,turn_worker_gate):
+    for fn in (status_gate,shutdown_gate,concierge_gate,telegram_gate,upstream_oauth_gate,single_gateway_owner_gate,turn_worker_gate,compression_fallback_gate):
         fn(root);print("PASS actual pinned-source "+fn.__name__)
 
 

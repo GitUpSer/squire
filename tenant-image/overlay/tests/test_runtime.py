@@ -198,6 +198,30 @@ def test_real_group_tools_block_private_access(hermes,scope,monkeypatch):
     assert SquireAdapter(PlatformConfig()).toolsets_for_source(None)==["memory","squire-group"]
 
 
+def test_background_agents_keep_tools_after_parent_turn_ends(hermes,scope):
+    import contextvars,threading,types
+    from hermes_cli.plugins import get_pre_tool_call_directive
+    from squire_overlay.adapter import _current_event
+    store=Store(scope.database);store.accept([event(scope)],scope);store.claim()
+    owner={"session_id":"parent","turn_id":"parent-turn"}
+    token=_current_event.set(types.SimpleNamespace(metadata={"squire_event_id":"one"}))
+    try:
+        assert get_pre_tool_call_directive("memory",{},tool_call_id="first",**owner)==(None,None)
+        store.finish("one",True)
+        # A delegate/cron child runs in a copy of the parent's context on another thread.
+        child=[];context=contextvars.copy_context()
+        thread=threading.Thread(target=lambda:child.append(context.run(get_pre_tool_call_directive,"memory",{},
+            tool_call_id="child",session_id="child",turn_id="child-turn")))
+        thread.start();thread.join()
+        assert child==[(None,None)]
+        assert get_pre_tool_call_directive("memory",{},tool_call_id="second",**owner)[0]=="block"
+        # Mid-turn compaction rotates session_id; the owner turn must stay fenced.
+        assert get_pre_tool_call_directive("memory",{},tool_call_id="rotated",session_id="rotated",turn_id="parent-turn")[0]=="block"
+        # Without hook identity the ledger stays strict.
+        assert get_pre_tool_call_directive("memory",{},tool_call_id="third")[0]=="block"
+    finally:_current_event.reset(token)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_context",[None,"The second option is blue","broker unavailable"])
 async def test_real_adapter_processing_completion_and_scoped_outbox(hermes,scope,monkeypatch,reply_context):
