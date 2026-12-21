@@ -1,6 +1,6 @@
 # Agent operating mode: updates, persistence, solutions (approach B) + two bugs
 
-Status: proposed 2026-12-21. Evidence: founder session `20261121_135207_b3d796` (2026-12-21, ~12h DataBazaar incident-pipeline build). Hermes v2026.9.24, pilot ("squire") runtime path only; the legacy Telegram path is out of scope.
+Status: Phases 0–4 shipped and live on the founder agent 2026-12-21 (image `tenant-pilot-v0.4.0-rc24`); evaluation and customer rollout still open — see Implementation status at the end. Evidence: founder session `20261121_135207_b3d796` (2026-12-21, ~12h DataBazaar incident-pipeline build). Hermes v2026.9.24, pilot ("squire") runtime path only; the legacy Telegram path is out of scope.
 
 ## Why (what the transcript showed)
 - Silence: 7h gap (08:21–15:21 UTC). The agent dispatches background `delegate_task` runs and ends its turn; heartbeats only fire inside a running turn. Upstream's delegation notice says "absorb it silently" (`gateway/run_notifications.py:1652,1825`) and it replied a literal `[SILENT]` 3 times.
@@ -26,7 +26,7 @@ The "duplicate history" was not a bug (in-place compaction archives old rows). T
 - Fixes: (1) founder volume: blank both models (live config edit, founder runs it); (2) new patch in `tenant-image/patches/` passing `model=self.model` on fallback, with a marker in `markers.tsv`.
 
 ## Phase 1 — Operating rules in the cached system prompt
-- Deliver via `agent.platform_hints.squire.append` in `overlay/managed/config.yaml`. It is part of the system prompt (`agent/system_prompt.py:56`), cache-stable, and reaches every tenant on the next image without touching SOUL.md. ~150 tokens:
+- Deliver via top-level `platform_hints.squire.append` (corrected: not under `agent:`; `agent/agent_init.py:1394` reads the top-level key) in `overlay/managed/config.yaml`. It is part of the system prompt (`agent/system_prompt.py:56`), cache-stable, and reaches every tenant on the next image without touching SOUL.md. ~150 tokens:
   - Finish the whole task. A check-in gets a one-line answer, then keep working. Milestones are for reporting, not stopping.
   - Before multi-step work, say in one line what you're about to do; send a short plain-language update at each milestone and whenever results come back.
   - Never report a problem alone: give the fix, the exact next step (who, where, link or command), and do every part you can yourself first.
@@ -36,7 +36,7 @@ The "duplicate history" was not a bug (in-place compaction archives old rows). T
 - Move `onboarding.POLICY` + `connections.GUIDE` from `pre_llm_call` to `ctx.register_system_prompt_section` (keep only the per-turn identity line). Saves ~950 tokens per user message, which accumulate in history.
 
 ## Phase 2 — Managed config knobs (no code)
-- `agent.intent_ack_continuation: true` (upstream: fixes "stops after stating intent" on non-Codex models).
+- ~~`agent.intent_ack_continuation: true`~~ Dropped after review: it treats any short "let me / I'll …" reply on a fresh session as a stall, including approval questions ("it costs $20 — want me to go ahead? Let me know"), and nudges the agent to act before the owner answers. Upstream `stall_guards` already covers real stalls; left at `auto`.
 - `agent.gateway_timeout: 1800` (template has 600); `agent.budget_warning_ratio: 0.8` so a capped turn ends with a plan.
 - `agent.gateway_notify_interval: 120`, `display.busy_ack_detail: true`. Keep `tool_progress: off` (too noisy for beginners).
 - Note: managed values become user-immutable; only pin keys we mean to own.
@@ -63,3 +63,29 @@ The "duplicate history" was not a bug (in-place compaction archives old rows). T
 - Persistence vs safety: the approval list must stay narrow and explicit so "keep going" never overrides it.
 - Goal judge cost and false "done"/"not done" verdicts; cap stays at 20 turns.
 - `register_system_prompt_section` freezes per session: policy text changes apply to new sessions only (the founder's session has run since 2026-11-21, so start a fresh one after rollout).
+
+## Implementation status (2026-12-21)
+
+### Shipped
+- **PR #21 — Phase 0 (`49e02cf`).** Bug A: the overlay tool ledger's owner is the first `turn_id` to reach it (`squire_overlay/__init__.py` `ledger_event_id`); other callers (delegates, async delegations, cron) skip the ledger, while approval and group checks still run first. Keyed on `turn_id` alone after review, because mid-turn compaction rotates `session_id`. Bug B: `patches/010-compression-fallback-main-model.patch` routes the fallback summary call to `provider="auto", model=self.model`, with a marker row and a `compression_fallback_gate` in `compatibility.py`. The founder volume's `compression.model` and `auxiliary.compression.model` were blanked by hand (backup at `/opt/data/config.yaml.bak-compression`).
+- **PR #22 — Phases 1–2 (`1cac1b9`).** Rules text in `overlay/managed/config.yaml` under `platform_hints.squire.append`; managed knobs `budget_warning_ratio: 0.8` and `gateway_notify_interval: 120`; `gateway_timeout: 1800` set by `bootstrap.py` for private runtimes only (groups keep 300; the template is aligned). The SOUL.md line-81 sentence is deleted and maintainer comments are stripped (new tenants); `bootstrap.py` removes that exact sentence from existing private volumes. Onboarding POLICY + identity and `connections.GUIDE` moved from `pre_llm_call` to `register_system_prompt_section` (about 900 tokens per user message saved), and the per-turn hook is removed. `display.busy_ack_detail` was not set because upstream already defaults it to true.
+- **PR #23 — Phases 3–4 (`d9c5c33`).** `squire_set_goal` tool (`persistence.py`, dm only) wraps Hermes `GoalManager` for the current session; the hint tells the agent to set a goal for multi-step tasks. No judge config was needed: the default `auxiliary.goal_judge` `provider: auto` resolves to the tenant's main route. `SquireAdapter.handle_message` rewrites the "absorb it silently" and "end your turn after acting on this one" sentences on internal events. A `transform_tool_result` nudge fires after 5 min without a user-visible send, at most 2 per turn; the "⏳ Working" heartbeat does not count as a send. Not in the original plan: goal continuations are parked behind the durable inbox so owner check-ins run first, and resume only if the goal is still active; `/approve`, `/deny`, `/stop`, `/cancel` and clarify answers now also reach goal and background-result turns.
+- **Rollout.** Image `tenant-pilot-v0.4.0-rc24`: founder `sha256:5929856dbb5377eb28b9bcbb6eb0c3f78288d55fa639d479d9b1cd6fa2710e66`, standard `sha256:0bba03288fa75e04e69ea3ae5f7148e6929bc1762bde3166af9d96230b928c57`. `pilot-runtime-canary-founder` and the founder's live agent `tenant-454b261928a88ef2` (previously rc23 `sha256:8d2dbe67…`) are verified in-container: vault, gateway and Hindsight up; rules present; SOUL sentence removed; timeout 1800; patch 010 applied; no plugin errors.
+- Each PR had an independent review; the findings were fixed before merge.
+
+### Open
+- **Evaluation not run.** The canary has no working messaging connection, so the four scripted scenarios and their baseline never ran. Next: the founder sends `/new`, restates the DataBazaar goal, and the resulting transcript is compared with session `20261121_135207_b3d796` (longest silence, resume after a check-in, a next step with every blocker, tokens per turn).
+- **Goal-judge cost per turn** has not been measured.
+- **Customer rollout:**
+  - Move `tenant-31683b60d4327c22393e9088` and `pilot-runtime-canary-standard` to rc24 (they are on rc18/rc20 with a dead registry token).
+  - Repoint control-api `TENANT_IMAGE` and `PILOT_FOUNDER_IMAGE`, and the founder's DB `image_ref`.
+  - Send `/new` on each customer agent (prompt sections freeze per session).
+
+### Known limits
+- A background agent's `execute_code` RPC tool calls carry no `turn_id`, so they are still vetoed after the parent turn ends (`shortcut:` comment in `__init__.py`).
+- Trial tenants whose model is the one-line `anthropic:claude-sonnet-5` get a cheaper Claude judge, not their main model.
+- If the goal judge fails, Hermes keeps continuing up to 20 turns. Stop a goal with `/goal clear` or `/goal pause`; `/stop` only ends the current turn.
+- A restart mid-goal leaves the goal active but idle until the owner writes (upstream behaviour).
+- A parked goal can resume while an `uncertain` inbox row holds owner work for operator review (as before this PR).
+- Group runtimes receive the hint sentence naming `squire_set_goal` but don't have the tool (harmless).
+
