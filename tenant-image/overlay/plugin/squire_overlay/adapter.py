@@ -22,6 +22,13 @@ _current_event=contextvars.ContextVar("squire_event",default=None)
 _final_send=contextvars.ContextVar("squire_final_send",default=False)
 log=logging.getLogger(__name__)
 _STALL_NOTICE_GRACE_SECONDS=10
+_live=None  # the connected gateway adapter, read by the silence-nudge hooks
+# Upstream wake notices tell the agent to stay quiet or stop; on Squire it should report and keep going.
+_NOTICE_REWRITES=(
+    ("If a result does not change the current conclusion, absorb it silently.","If this moves the task forward, tell the user in one line, then take the next step."),
+    ("If you are still waiting on siblings, end your turn after acting on this one.","If you are still waiting on siblings, do not redo their work; after acting on this one, keep going with whatever else the task needs."),
+)
+_GOAL_CONTINUATION="[Continuing toward your standing goal"
 
 
 def model_configured(config):
@@ -78,11 +85,12 @@ class SquireAdapter(BasePlatformAdapter):
         config.extra["thread_sessions_per_user"]=False
         super().__init__(config,Platform("squire"))
         self.scope=RuntimeConfig.from_env();self.store=Store(self.scope.database);self.broker=Broker(self.scope)
-        self._tasks=[];self._completion=None;self._send_counts={}
+        self._tasks=[];self._completion=None;self._send_counts={};self.last_heard=time.monotonic()
 
     async def connect(self,*,is_reconnect=False):
         if self._running:return True
         self._running=True
+        global _live;_live=self
         from .media import cleanup
         await asyncio.to_thread(cleanup,self.scope)
         self._model_ready=await asyncio.to_thread(model_configured,self.scope)
@@ -144,6 +152,19 @@ class SquireAdapter(BasePlatformAdapter):
         finally:
             _current_event.reset(token)
 
+    async def handle_message(self,event):
+        if event.internal and isinstance(event.text,str):
+            for old,new in _NOTICE_REWRITES:event.text=event.text.replace(old,new)
+        return await super().handle_message(event)
+
+    def _spawn_drain_task(self,pending_event,session_key):
+        # Upstream queues a goal continuation ahead of user messages, but the owner's messages wait in
+        # the durable inbox until this session is idle. Let them go first; the goal judge runs again
+        # after their turn and re-queues the continuation.
+        if ((pending_event.text or "").startswith(_GOAL_CONTINUATION) and not pending_event.internal
+                and "squire_event_id" not in pending_event.metadata and self.store.has_pending()):return
+        super()._spawn_drain_task(pending_event,session_key)
+
     async def _dispatch_inline_reply(self,event,*,log_cmd=None):
         token=_current_event.set(event if self.owns_durable_event(event) else None)
         try:
@@ -159,7 +180,11 @@ class SquireAdapter(BasePlatformAdapter):
                 await asyncio.sleep(1);continue
             # Hermes releases its guard after the completion hook and cleanup.
             # A new durable turn must never enter its in-memory busy queue.
-            if any(not self._session_task_is_stale(key) for key in self._active_sessions):
+            busy=[key for key in self._active_sessions if not self._session_task_is_stale(key)]
+            if busy:
+                # Goal continuations and background-result turns run outside _await_completion;
+                # the owner's /approve, /stop and clarify answers must still reach them.
+                for key in busy:await self._pump_control(key)
                 await asyncio.sleep(.25);continue
             envelope=await self._persist(self.store.claim)
             if not envelope:await asyncio.sleep(.25);continue
@@ -239,35 +264,38 @@ class SquireAdapter(BasePlatformAdapter):
                 if self._idle_seconds(session_key,current-started)>=notice_after:
                     await self._persist(self.store.notify_waiting,event.message_id)
                 next_notice_check=current+2
-            if self.scope.kind=="dm":
-                clarify=False
-                try:
-                    from tools.clarify_gateway import get_pending_for_session
-                    clarify=get_pending_for_session(session_key,include_choice_prompts=True) is not None
-                except Exception:pass
-                def is_control(envelope):
-                    text=envelope["payload"].get("text","")
-                    if not isinstance(text,str) or envelope["event_id"].startswith("approval:"):return False
-                    text=text.strip()
-                    command=text.split(maxsplit=1)[0].lower() if text else ""
-                    return command in {"/approve","/deny","/stop","/cancel"} or clarify
-                control=await self._persist(self.store.claim_control,is_control)
-                if control:
-                    try:
-                        if expired(control["payload"].get("expires_at",0)):
-                            await self._persist(self.store.cancel,control["event_id"]);continue
-                        reply=self._message_event(control)
-                    except Exception:
-                        await self._persist(self.store.cancel,control["event_id"]);continue
-                    token=_current_event.set(reply)
-                    try:
-                        await self.handle_message(reply)
-                        # The inline control path does not fire processing hooks.
-                        if not reply._gateway_accepted:await self._persist(self.store.finish,control["event_id"],True)
-                    except Exception:await self._finish_turn(reply,False,reason="gateway_dispatch_failed")
-                    finally:_current_event.reset(token)
+            await self._pump_control(session_key)
             try:await asyncio.wait_for(completion.wait(),timeout=.2)
             except asyncio.TimeoutError:pass
+
+    async def _pump_control(self,session_key):
+        if self.scope.kind!="dm":return
+        clarify=False
+        try:
+            from tools.clarify_gateway import get_pending_for_session
+            clarify=get_pending_for_session(session_key,include_choice_prompts=True) is not None
+        except Exception:pass
+        def is_control(envelope):
+            text=envelope["payload"].get("text","")
+            if not isinstance(text,str) or envelope["event_id"].startswith("approval:"):return False
+            text=text.strip()
+            command=text.split(maxsplit=1)[0].lower() if text else ""
+            return command in {"/approve","/deny","/stop","/cancel"} or clarify
+        control=await self._persist(self.store.claim_control,is_control)
+        if not control:return
+        try:
+            if expired(control["payload"].get("expires_at",0)):
+                await self._persist(self.store.cancel,control["event_id"]);return
+            reply=self._message_event(control)
+        except Exception:
+            await self._persist(self.store.cancel,control["event_id"]);return
+        token=_current_event.set(reply)
+        try:
+            await self.handle_message(reply)
+            # The inline control path does not fire processing hooks.
+            if not reply._gateway_accepted:await self._persist(self.store.finish,control["event_id"],True)
+        except Exception:await self._finish_turn(reply,False,reason="gateway_dispatch_failed")
+        finally:_current_event.reset(token)
 
     def _idle_seconds(self,session_key,elapsed):
         # Notify only. A live task still owns the conversation and may have
@@ -379,6 +407,8 @@ class SquireAdapter(BasePlatformAdapter):
         if event and event.metadata.get("squire_approval_id") and _final_send.get() and not _media:payload["_approval_id"]=event.metadata["squire_approval_id"]
         if reply_to and event:payload["reply_to"]=event.metadata.get("squire_provider_message_id",reply_to)
         self.store.enqueue(payload)
+        # Interim sends include the gateway's "Working" heartbeat; agent commentary is tracked by on_interim_message.
+        if not (metadata or {}).get("_interim_send"):self.last_heard=time.monotonic()
         return SendResult(success=True,message_id=key)
 
     async def _send_file(self,chat_id,path,kind,caption=None,reply_to=None,metadata=None,file_name=None):
