@@ -11,10 +11,10 @@ if (params.has('invite') || params.has('claim')) history.replaceState(null, '', 
 // Returning from Google or GitHub: take the one-time code out of the address bar and history at once.
 const returned = new URLSearchParams(location.search);
 let oauthReturn = null;
-if (dashboardRoute && (returned.has('code') || returned.has('error'))) {
+if (dashboardRoute && (returned.has('code') || returned.has('error') || returned.has('setup_action'))) {
   const provider = sessionStorage.getItem('squire-oauth-provider');
   sessionStorage.removeItem('squire-oauth-provider');
-  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error')};
+  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error'), setup: returned.get('setup_action')};
   history.replaceState(null, '', location.pathname);
 }
 if (dashboardRoute) {
@@ -139,8 +139,9 @@ function liveButton(label, className, handler) {
   });
   return button;
 }
-async function startConnection(provider) {
-  const { authorize_url } = await api(`/connections/${provider}/start`, {});
+// install: begin at GitHub's install screen (pick the account and repositories, then sign in) rather than a bare sign-in.
+async function startConnection(provider, install = false) {
+  const { authorize_url } = await api(`/connections/${provider}/start`, {install});
   if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. Nothing was connected.');
   // The provider's redirect does not say which service it was for.
   sessionStorage.setItem('squire-oauth-provider', provider);
@@ -182,6 +183,13 @@ async function finishOAuth() {
   const back = oauthReturn; oauthReturn = null;
   if (!back || !Object.hasOwn(SERVICES, back.provider) || !account?.tenant_id) return;
   const name = SERVICES[back.provider].name, find = data => (data.connections || []).find(item => item.provider === back.provider);
+  if (back.provider === 'github' && !back.declined && !back.state && (back.code || back.setup)) {
+    // Back from GitHub's install screen without our state: a code we cannot tie to this session is
+    // never used. An organization owner still has to approve a request; otherwise sign in normally.
+    if (back.setup === 'request') { notice('Your request to install Squire was sent to the organization’s owners. Connect GitHub again once they approve it.'); return; }
+    await startConnection('github');
+    return;
+  }
   if (back.declined || !back.code || !back.state) { notice(`${name} was not connected because the request was not approved.`); return; }
   // Reconnecting keeps the owner's existing choices; only a first connection gets the defaults.
   // An unreachable vault says nothing either way, so it must not be taken for "never connected".
@@ -271,6 +279,10 @@ function serviceCard(provider, data) {
   const disconnect = () => liveButton('Disconnect', 'quiet', () => endConnection(provider));
   if (!data.available) status.textContent = 'Unavailable right now.';
   else if (!connection && !info.configured) status.textContent = 'Not available yet.';
+  else if (!connection && provider === 'github') {
+    status.textContent = 'Not connected. On GitHub you choose the account and the repositories your Squire may see.';
+    card.append(liveButton('Connect GitHub', 'secondary', () => startConnection(provider, true)), liveButton('Squire is already installed on my GitHub', 'quiet', () => startConnection(provider)));
+  }
   else if (!connection) { status.textContent = 'Not connected.'; card.append(connect('Connect ' + service.name)); }
   else if (connection.status === 'reconnect_required') { status.textContent = `Reconnect required. ${service.name} no longer accepts your Squire’s access for ${connection.identity}.`; card.append(connect('Reconnect ' + service.name), disconnect()); }
   else if (connection.status === 'awaiting_installation') {

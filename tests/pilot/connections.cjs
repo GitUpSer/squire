@@ -53,6 +53,16 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.getByText('Unexpected sign-in address. Nothing was connected.').waitFor();
   assert.equal(new URL(page.url()).origin, web, 'an authorize address outside the allowlist must not be followed');
 
+  assert.deepEqual(sent('/github/start').map(call => call.body), [{install: true}], 'a first GitHub connection begins at the install screen');
+  // GitHub's install screen returning a code without our state: the code is never completed; a plain sign-in starts instead.
+  await page.evaluate(() => sessionStorage.setItem('squire-oauth-provider', 'github'));
+  await page.goto(web + '/dashboard?code=unbound-code&installation_id=1&setup_action=install');
+  await page.getByText('Unexpected sign-in address. Nothing was connected.').waitFor();
+  assert.equal(page.url(), web + '/dashboard');
+  assert.deepEqual(sent('/github/start').map(call => call.body), [{install: true}, {install: false}]);
+  assert.equal(sent('/github/complete').length, 0, 'a code that came back without the state is never used');
+  note('GitHub connects through the install screen, and an unbound code is discarded for a fresh sign-in');
+
   await page.getByRole('button', {name: 'Connect Google Calendar'}).click();
   await page.getByText('Connected as owner@fixture.invalid.').waitFor();
   assert.equal(page.url(), web + '/dashboard', 'the one-time code must leave the address bar');
