@@ -141,9 +141,10 @@ jobs:
             sleep 2
           done
           [ "${up:-}" = 1 ] || { echo "vault never answered on 127.0.0.1:8082"; exit 1; }
-          owner="$(docker exec vault-boot sh -c 'for p in /proc/[0-9]*; do grep -qa squire_vault.py "$p/cmdline" 2>/dev/null && stat -c %U "$p"; done' | sort -u)"
+          owner="$(docker exec vault-boot sh -c 'for p in /proc/[0-9]*; do grep -qa squire_vault.py "$p/cmdline" 2>/dev/null && stat -c %U "$p"; done; true' | sort -u)"
           [ "$owner" = squire-vault ] || { echo "vault runs as: ${owner:-nobody}"; exit 1; }
-          [ "$(docker exec vault-boot stat -c '%U %a' /opt/data/.squire-vault)" = "squire-vault 700" ]
+          state="$(docker exec vault-boot stat -c '%U %a' /opt/data/.squire-vault)"
+          [ "$state" = "squire-vault 700" ] || { echo "vault state dir is: $state"; exit 1; }
           if docker exec -u hermes vault-boot ls /opt/data/.squire-vault >/dev/null 2>&1; then
             echo "the agent's user can read the vault's state"; exit 1
           fi
