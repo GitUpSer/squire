@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import hmac
@@ -29,6 +30,24 @@ _NOTICE_REWRITES=(
     ("If you are still waiting on siblings, end your turn after acting on this one.","If you are still waiting on siblings, do not redo their work; after acting on this one, keep going with whatever else the task needs."),
 )
 _GOAL_CONTINUATION="[Continuing toward your standing goal"
+# Owner-facing text from upstream machinery (hermes_cli/goals.py + goal_command.py, the /new and /model
+# replies): the owner only ever hears from the agent, in plain words. Prefixes are pinned by tests.
+_GOAL_NOTICES=("↻ Continuing toward goal","🚫 Goal judged unachievable","⏸ Goal paused","✓ Goal achieved",
+    "⏳ Goal parked","✗ Quality gate failed","▶ Goal resumed","⊙ Goal set","✓ Goal cleared.")
+_BUDGET_PAUSE=re.compile(r"⏸ Goal paused — \d+/\d+ turns used")
+_RESET_HEADERS=("✨ Session reset!","✨ New session started")
+_MODEL_SWITCHED=re.compile(r"Model switched to `([^`]+)`")
+KEEP_GOING="I've been working on this for a while — want me to keep going? Just reply and I'll continue."
+FRESH_START="Fresh start — what would you like to work on?"
+
+
+def plain(text):
+    """The owner-facing form of an outgoing message; None hides it."""
+    if _BUDGET_PAUSE.match(text):return KEEP_GOING
+    if text.startswith(_GOAL_NOTICES):return None
+    if text.startswith(_RESET_HEADERS):return FRESH_START
+    model=_MODEL_SWITCHED.match(text)
+    return f"Done — I'm using {model[1]} now." if model else text
 
 
 def model_configured(config):
@@ -172,6 +191,14 @@ class SquireAdapter(BasePlatformAdapter):
         session_id=self.gateway_runner.session_store.peek_session_id(session_key)
         return bool(session_id) and GoalManager(session_id).is_active()
 
+    def _resume_paused_goal(self,session_key):
+        # A judge pause (owner input needed, or out of turns) ends on the agent's question; the owner's
+        # reply is the answer, so it resumes the goal. An explicit /goal pause stays paused.
+        from hermes_cli.goals import GoalManager
+        session_id=self.gateway_runner.session_store.peek_session_id(session_key)
+        goal=GoalManager(session_id) if session_id else None
+        if goal and goal.state and goal.state.status=="paused" and goal.state.paused_reason!="user-paused":goal.resume()
+
     async def _dispatch_inline_reply(self,event,*,log_cmd=None):
         token=_current_event.set(event if self.owns_durable_event(event) else None)
         try:
@@ -241,6 +268,9 @@ class SquireAdapter(BasePlatformAdapter):
                     await self._persist(self.store.cancel,envelope["event_id"]);continue
                 if any(not self._session_task_is_stale(key) for key in self._active_sessions):
                     await self._persist(self.store.defer,envelope["event_id"]);continue
+                if self.scope.kind=="dm" and not envelope["event_id"].startswith("approval:") and not event.text.lstrip().startswith("/"):
+                    try:await asyncio.to_thread(self._resume_paused_goal,self._event_session_key(event))
+                    except Exception:log.warning("Squire could not resume the paused goal",exc_info=True)
                 dispatch_started=True
                 await self.handle_message(event)
                 if not event._gateway_accepted:
@@ -391,6 +421,9 @@ class SquireAdapter(BasePlatformAdapter):
 
     async def send(self,chat_id,content,reply_to=None,metadata=None,*,_media=None):
         if str(chat_id)!=self.scope.conversation_id:return SendResult(success=False,error="destination outside runtime scope",error_kind="forbidden")
+        if isinstance(content,str) and not _media:
+            content=plain(content)
+            if content is None:return SendResult(success=True,message_id="hidden")
         if not content and not _media:return SendResult(success=True,message_id="empty")
         event=_current_event.get();event_id=event.metadata.get("squire_event_id") if event else None
         deadline=event.metadata.get("squire_expires_at",0) if event else None
@@ -462,6 +495,11 @@ class SquireAdapter(BasePlatformAdapter):
     async def get_chat_info(self,chat_id):
         if str(chat_id)!=self.scope.conversation_id:raise ValueError("destination outside runtime scope")
         return {"name":"Squire conversation","type":self.scope.kind}
+
+    @staticmethod
+    def extract_local_files(content):
+        # Only deliberate sends (MEDIA: tags, send tools) attach files; a path mentioned in prose stays text.
+        return [],content
 
     def toolsets_for_source(self,source):
         # Nonempty, explicit replacement; no empty-list -> all-tools fallback.
