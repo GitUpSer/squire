@@ -425,9 +425,11 @@ def test_scoped_token_is_dm_only_confined_to_one_repository_and_maps_refusals(co
     assert response.status_code == 200 and response.json() == {"token": "ghu_SCOPED-SECRET"}
     request = github.calls.last.request
     assert request.headers["authorization"] == "Basic " + base64.b64encode(b"github-id:github-app-secret").decode()
-    # Exactly these two permissions: anything more (workflows above all) would widen what the agent can do.
+    # Exactly these: write for code and pull requests, read-only for test results. Anything more
+    # (workflows above all) would widen what the agent can do.
     assert json.loads(request.content) == {"access_token": "ghu_ACCESS-SECRET", "target": "octo-org", "repositories": ["hello.world"],
-                                           "permissions": {"contents": "write", "pull_requests": "write"}}
+                                           "permissions": {"contents": "write", "pull_requests": "write", "checks": "read",
+                                                           "statuses": "read", "actions": "read"}}
 
     for status in (403, 404, 422):
         github.mock(return_value=httpx.Response(status, json={"message": "refused"}))
