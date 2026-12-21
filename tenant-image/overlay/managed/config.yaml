@@ -22,10 +22,10 @@ logging:
 # Operating mode for the pilot agent: cached system-prompt text, not per-turn
 # injection. Managed keys are user-immutable, so pin only what we mean to own.
 agent:
-  # Re-prompt when the model states an intent but makes no tool call, on all
-  # models (upstream "auto" covers only codex_responses).
-  intent_ack_continuation: true
-  # One-time "wrap up with a plan" notice at 80% of a finite max_turns cap.
+  # intent_ack_continuation stays upstream "auto": "true" re-prompts any short
+  # "let me / I'll ..." reply on a fresh session, including approval questions,
+  # nudging the agent to act before the owner answers. stall_guards already covers stalls.
+  # One-time "checkpoint progress, then continue" notice at 80% of a finite max_turns cap.
   budget_warning_ratio: 0.8
   # "Still working" status during long turns (upstream default 180).
   gateway_notify_interval: 120

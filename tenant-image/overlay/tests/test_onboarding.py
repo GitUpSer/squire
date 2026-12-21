@@ -1,3 +1,4 @@
+import types
 import json
 import yaml
 from squire_overlay.onboarding import section
@@ -43,9 +44,12 @@ def test_actual_hermes_puts_policy_and_rules_in_the_cached_system_prompt(hermes,
     # Nothing static is appended to each user message any more.
     assert not any(invoke_hook('pre_llm_call',platform='squire',session_id='owner-session',user_message='How much does it cost?'))
     from hermes_cli.config import load_config
-    from agent.system_prompt import _resolve_platform_hint
+    from agent.agent_init import _apply_agent_section
+    from agent.system_prompt import platform_hint
     config=load_config()
-    agent=type('Agent',(),{'_platform_hint_overrides':config['platform_hints']})()
-    assert 'Finish the whole task' in _resolve_platform_hint(agent,'squire','base')
-    assert config['agent']['intent_ack_continuation'] is True and config['agent']['budget_warning_ratio']==0.8
+    # Real Hermes path: config -> agent._platform_hint_overrides -> system-prompt hint for "squire".
+    agent=types.SimpleNamespace(platform='squire',run_budget_seconds=None)
+    _apply_agent_section(agent,config)
+    assert 'Finish the whole task' in platform_hint(agent)
+    assert config['agent'].get('intent_ack_continuation','auto')=='auto' and config['agent']['budget_warning_ratio']==0.8
     assert config['agent']['gateway_notify_interval']==120
