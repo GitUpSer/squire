@@ -41,6 +41,8 @@ module.exports = async function connectionsChecks(page, web, note) {
   // The provider's consent page: approve at once and come back the way Google does.
   await page.route('https://accounts.google.com/**', route => route.fulfill({status: 302, headers: {location: web + '/dashboard?code=fixture-code&state=fixture-state'}}));
   const sent = path => calls.filter(call => call.path === path);
+  // Saves are debounced and asynchronous; wait for the request itself rather than a fixed time.
+  const saved = async count => { for (let i = 0; i < 100 && sent('/google_calendar/settings').length < count; i++) await page.waitForTimeout(100); };
 
   await page.goto(web + '/dashboard');
   await page.getByRole('heading', {name: 'Connected services'}).waitFor();
@@ -56,22 +58,43 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.getByText('Old team (access removed)').waitFor();
   note('connect returns through the provider, completes once with the session, and cleans the address bar');
 
+  // A first connection starts with everything usable switched on, without the owner saving anything.
+  const everything = {'calendar.read_events': {primary: 'auto'}, 'calendar.create_event': {primary: 'auto'}, 'calendar.invite_guests': {primary: 'auto'}};
+  assert.deepEqual(sent('/google_calendar/settings').map(call => call.body), [{resources: ['primary'], policies: everything}],
+    'a calendar whose access was removed is not switched on');
+  const permissions = page.locator('details.permissions');
+  assert.equal(await permissions.getAttribute('open'), null, 'permissions start collapsed');
+  await permissions.locator('> summary', {hasText: 'Permissions · 1 of 2 calendars in use'}).click();
   const personal = page.locator('fieldset', {hasText: 'Personal'});
-  assert.equal(await personal.getByLabel('Create events').isVisible(), false, 'actions appear only for a ticked calendar');
-  await personal.getByLabel('Personal').check();
-  assert.equal(await personal.getByLabel('Create events').inputValue(), 'off', 'every action starts Off');
-  await personal.getByLabel('Create events').selectOption({label: 'Ask me first (recommended)'});
-  // A background refresh carrying different data must not wipe unsaved choices.
+  assert.equal(await personal.getByLabel('Personal').isChecked(), true);
+  assert.equal(await personal.getByLabel('Create events').isVisible(), false, 'each calendar\'s actions are collapsed too');
+  await personal.locator('summary').click();
+  assert.equal(await personal.getByLabel('Create events').inputValue(), 'auto');
+  assert.equal(await page.getByRole('button', {name: 'Save choices'}).count(), 0, 'choices save themselves');
+  note('a first connection allows everything usable and keeps the permissions folded away');
+
+  await personal.getByLabel('Create events').selectOption({label: 'Ask me first'});
+  // A background refresh carrying different data must not wipe a choice that is still being saved.
   vault.connections[0].resources[0].name = 'Renamed meanwhile';
   await page.evaluate(() => refresh());
   assert.equal(await personal.getByLabel('Create events').inputValue(), 'ask');
   vault.connections[0].resources[0].name = 'Personal';
-  await page.getByRole('button', {name: 'Save choices'}).click();
-  await page.getByText('Your Google Calendar choices are saved.').waitFor();
-  assert.deepEqual(sent('/google_calendar/settings')[0].body, {resources: ['primary'],
-    policies: {'calendar.read_events': {primary: 'off'}, 'calendar.create_event': {primary: 'ask'}, 'calendar.invite_guests': {primary: 'off'}}});
+  await page.locator('#notice', {hasText: 'Saved.'}).waitFor();
+  assert.deepEqual(sent('/google_calendar/settings')[1].body, {resources: ['primary'], policies: {...everything, 'calendar.create_event': {primary: 'ask'}}});
+  // The refresh redraws the form; the panels the owner opened must stay open.
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
   assert.equal(await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Create events').inputValue(), 'ask');
-  note('permission choices survive a background refresh and are saved as a full replacement');
+  assert.equal(await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Create events').isVisible(), true, 'open panels survive a refresh');
+
+  await page.locator('fieldset', {hasText: 'Personal'}).getByLabel('Personal').uncheck();
+  await saved(3);
+  assert.deepEqual(sent('/google_calendar/settings')[2].body, {resources: [], policies: {}});
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  await page.getByRole('button', {name: 'Use all calendars'}).click();
+  await saved(4);
+  assert.deepEqual(sent('/google_calendar/settings')[3].body, {resources: ['primary'], policies: everything},
+    'a calendar ticked again starts fully allowed');
+  note('choices save as they are made, survive a background refresh, and one button switches everything on');
 
   const approval = page.locator('#action-approval-list .approval');
   await approval.getByText('Invitations will be sent to every guest').waitFor();
