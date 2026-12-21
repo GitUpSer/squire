@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from control_api import __version__, provisioning
 from control_api.config import get_settings
 from control_api.db import init_db
-from control_api.routers import internal, public, pilot
+from control_api.routers import connections, internal, public, pilot
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +79,7 @@ def create_app() -> FastAPI:
     app.include_router(internal.router)
     app.include_router(public.router)
     app.include_router(pilot.router)
+    app.include_router(connections.router)
 
     @app.get("/healthz", tags=["ops"])
     def healthz() -> dict[str, str]:

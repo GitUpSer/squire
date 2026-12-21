@@ -8,6 +8,15 @@ let claim = dashboardRoute ? params.get('claim') || sessionStorage.getItem('squi
 if (invitation) sessionStorage.setItem('squire-invitation', invitation);
 if (claim) sessionStorage.setItem('squire-account-claim', claim);
 if (params.has('invite') || params.has('claim')) history.replaceState(null, '', location.pathname + location.search);
+// Returning from Google or GitHub: take the one-time code out of the address bar and history at once.
+const returned = new URLSearchParams(location.search);
+let oauthReturn = null;
+if (dashboardRoute && (returned.has('code') || returned.has('error'))) {
+  const provider = sessionStorage.getItem('squire-oauth-provider');
+  sessionStorage.removeItem('squire-oauth-provider');
+  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error')};
+  history.replaceState(null, '', location.pathname);
+}
 if (dashboardRoute) {
   document.title = 'Your Squire dashboard';
   $('dashboard-intro').hidden = false;
@@ -105,6 +114,172 @@ async function loadApprovals() {
     $('approvals').append(card);
   }
 }
+// ---- Connected services (Calendar, GitHub). Server data is only ever placed with textContent. ----
+const SERVICES = {
+  google_calendar: {name: 'Google Calendar', resources: 'calendars', actions: [['calendar.read_events', 'Read events'], ['calendar.create_event', 'Create events', true], ['calendar.invite_guests', 'Invite guests', true]]},
+  github: {name: 'GitHub', resources: 'repositories', actions: [['github.read', 'Read issues and pull requests'], ['github.update_issue', 'Update issue details', true], ['github.close_issue', 'Close or reopen issues', true]]}
+};
+const ACTION_LABELS = Object.fromEntries(Object.values(SERVICES).flatMap(service => service.actions.map(([id, label]) => [id, label])));
+// The only places a Connect button may send the browser, whatever the API answers.
+const AUTHORIZE_ORIGINS = ['https://accounts.google.com', 'https://github.com'];
+let connectionsDirty = false, renderedCards = '', renderedActionApprovals = '', renderedActivity = '';
+function el(tag, text, className) { const node = document.createElement(tag); if (text != null) node.textContent = text; if (className) node.className = className; return node; }
+const when = seconds => new Date(seconds * 1000).toLocaleString();
+const show = value => value == null || value === '' ? '(empty)' : Array.isArray(value) ? (value.length ? value.map(String).join(', ') : '(none)') : typeof value === 'object' ? JSON.stringify(value) : String(value);
+// Link https: only, so a javascript: or data: address coming from an agent stays inert.
+function safeLink(url, text) {
+  try { if (new URL(url).protocol !== 'https:') return null; } catch { return null; }
+  const link = el('a', text); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; return link;
+}
+function liveButton(label, className, handler) {
+  const button = el('button', label, className); button.type = 'button';
+  button.addEventListener('click', async () => {
+    const owner = account?.account_id; button.disabled = true; notice('');
+    try { await handler(); } catch (error) { if (owner === account?.account_id) notice(error.message, true); } finally { button.disabled = false; }
+  });
+  return button;
+}
+async function startConnection(provider) {
+  const { authorize_url } = await api(`/connections/${provider}/start`, {});
+  if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. Nothing was connected.');
+  // The provider's redirect does not say which service it was for.
+  sessionStorage.setItem('squire-oauth-provider', provider);
+  location.assign(authorize_url);
+}
+async function endConnection(provider) {
+  const name = SERVICES[provider].name;
+  if (!confirm(`Disconnect ${name}? Your Squire loses access and your choices for it are cleared.`)) return;
+  const result = await api(`/connections/${provider}/disconnect`, {});
+  await loadConnections(provider);
+  notice(result.provider_revoked ? `${name} is disconnected.` : `${name} is disconnected from your Squire. To finish, also remove Squire in your ${name} account’s connected apps.`);
+}
+async function finishOAuth() {
+  const back = oauthReturn; oauthReturn = null;
+  if (!back || !Object.hasOwn(SERVICES, back.provider) || !account?.tenant_id) return;
+  const name = SERVICES[back.provider].name;
+  if (back.declined || !back.code || !back.state) { notice(`${name} was not connected because the request was not approved.`); return; }
+  await api(`/connections/${back.provider}/complete`, {code: back.code, state: back.state});
+  notice(`${name} is connected. Everything is off until you choose what your Squire may do below.`);
+}
+function settingsForm(provider, connection) {
+  const service = SERVICES[provider], form = el('form'), resources = connection.resources || [];
+  form.addEventListener('submit', event => event.preventDefault());
+  // Unsaved choices must survive the 10-second refresh.
+  form.addEventListener('change', () => { connectionsDirty = true; });
+  if (!resources.length) { form.append(el('p', `No ${service.resources} are available yet.`, 'hint')); return form; }
+  form.append(el('p', `Tick the ${service.resources} your Squire may use, then choose what it may do in each.`, 'hint'));
+  for (const resource of resources) {
+    const set = el('fieldset'), legend = el('legend'), tick = el('label', null, 'check'), box = el('input'), options = el('div');
+    box.type = 'checkbox'; box.value = resource.id; box.checked = !!resource.selected;
+    tick.append(box, el('span', resource.status === 'access_removed' ? `${resource.name} (access removed)` : resource.name));
+    legend.append(tick); options.hidden = !box.checked;
+    box.addEventListener('change', () => { options.hidden = !box.checked; });
+    for (const [action, label, write] of service.actions) {
+      const field = el('label', label), select = el('select'); select.dataset.action = action;
+      for (const [value, text] of write ? [['off', 'Off'], ['ask', 'Ask me first (recommended)'], ['auto', 'Allow automatically']] : [['off', 'Off'], ['auto', 'On']]) select.add(new Option(text, value));
+      select.value = connection.policies?.[action]?.[resource.id] || 'off';
+      if (select.selectedIndex < 0) select.value = 'off';
+      field.append(select); options.append(field);
+    }
+    set.append(legend, options); form.append(set);
+  }
+  form.append(liveButton('Save choices', '', async () => {
+    const chosen = [], policies = {};
+    for (const set of form.querySelectorAll('fieldset')) {
+      const box = set.querySelector('input'); if (!box.checked) continue;
+      chosen.push(box.value);
+      for (const select of set.querySelectorAll('select')) (policies[select.dataset.action] ||= {})[box.value] = select.value;
+    }
+    await api(`/connections/${provider}/settings`, {resources: chosen, policies});
+    await loadConnections(provider);
+    notice(`Your ${service.name} choices are saved.`);
+  }));
+  return form;
+}
+function serviceCard(provider, data) {
+  const service = SERVICES[provider], info = data.providers?.[provider] || {};
+  const connection = (data.connections || []).find(item => item.provider === provider);
+  const card = el('section', null, 'service'), heading = el('h3', service.name), status = el('p');
+  card.dataset.provider = provider; heading.tabIndex = -1; card.append(heading, status);
+  const connect = label => liveButton(label, 'secondary', () => startConnection(provider));
+  const disconnect = () => liveButton('Disconnect', 'quiet', () => endConnection(provider));
+  if (!data.available) status.textContent = 'Unavailable right now.';
+  else if (!connection && !info.configured) status.textContent = 'Not available yet.';
+  else if (!connection) { status.textContent = 'Not connected.'; card.append(connect('Connect ' + service.name)); }
+  else if (connection.status === 'reconnect_required') { status.textContent = `Reconnect required. ${service.name} no longer accepts your Squire’s access for ${connection.identity}.`; card.append(connect('Reconnect ' + service.name), disconnect()); }
+  else if (connection.status === 'awaiting_installation') {
+    status.textContent = `Connected as ${connection.identity}. Awaiting organization approval: the Squire app is not yet installed on an account or organization you can use. `;
+    const link = safeLink(info.install_url, 'Install or request the Squire app on GitHub'); if (link) status.append(link);
+    card.append(disconnect());
+  } else { status.textContent = `Connected as ${connection.identity}.`; card.append(settingsForm(provider, connection), disconnect()); }
+  return card;
+}
+function previewRows(approval) {
+  const preview = approval.preview && typeof approval.preview === 'object' ? {...approval.preview} : {}, rows = [];
+  const take = (key, label, format = show) => { if (preview[key] != null) rows.push([label, format(preview[key])]); delete preview[key]; };
+  if (approval.provider === 'google_calendar') {
+    take('calendar', 'Calendar'); take('title', 'Title'); take('start', 'Starts'); take('end', 'Ends'); take('time_zone', 'Time zone'); take('recurrence', 'Repeats'); take('location', 'Location'); take('description', 'Description'); take('guests', 'Guests');
+    take('sends_invitations', 'Invitations', sent => sent ? 'Invitations will be sent to every guest' : 'No invitations will be sent');
+  } else {
+    take('repository', 'Repository'); take('number', 'Issue', number => '#' + number); take('title', 'Current title');
+    const changes = preview.changes && typeof preview.changes === 'object' ? preview.changes : {}; delete preview.changes;
+    for (const [field, change] of Object.entries(changes)) rows.push([`${field}: before`, show(change?.before)], [`${field}: after`, show(change?.after)]);
+  }
+  // Never hide part of what is being approved: fields this page does not know are shown as they are.
+  for (const [key, value] of Object.entries(preview)) if (value != null) rows.push([key, show(value)]);
+  if (!rows.length) rows.push(['Where', show(approval.resource)]);
+  return rows;
+}
+function approvalCard(approval) {
+  const card = el('div', null, 'approval'), details = el('dl');
+  card.append(el('h4', `${SERVICES[approval.provider]?.name || approval.provider}: ${ACTION_LABELS[approval.action] || approval.action}`));
+  for (const [term, value] of previewRows(approval)) details.append(el('dt', term), el('dd', value));
+  card.append(details, el('p', `Expires ${when(approval.expires_at)}.`, 'hint'));
+  const outcomes = {done: 'Done.', denied: 'Declined. Nothing was changed.', failed: 'Approved, but the action failed.', stale: 'Not done: it changed after this preview was made. Ask your Squire to try again.', unknown: 'Approved, but the outcome could not be confirmed. Check before asking again.'};
+  for (const [decision, label, className] of [['approve', 'Approve', ''], ['deny', 'Decline', 'secondary']]) card.append(liveButton(label, className, async () => {
+    try {
+      const result = await api('/connections/approvals/' + encodeURIComponent(approval.id), {decision});
+      notice(outcomes[result.state] || 'Recorded.', ['failed', 'stale', 'unknown'].includes(result.state));
+    } finally { await loadConnections('approvals').catch(() => {}); }
+  }));
+  return card;
+}
+function activityItem(entry) {
+  const allowed = {auto: 'allowed automatically', ask: 'approved by you'}, outcomes = {done: 'done', failed: 'failed', stale: 'not done (it had changed)', unknown: 'outcome unknown'};
+  const item = el('li', [when(entry.at), SERVICES[entry.provider]?.name || entry.provider, ACTION_LABELS[entry.action] || entry.action, entry.resource, allowed[entry.mode] || entry.mode, outcomes[entry.outcome] || entry.outcome].join(' · '));
+  const link = entry.url && safeLink(entry.url, 'Open'); if (link) item.append(' · ', link);
+  return item;
+}
+function renderConnections(data, focus) {
+  $('connections').hidden = false;
+  const status = data.available ? '' : 'Connected services are unavailable right now. This page keeps trying.';
+  if ($('connections-status').textContent !== status) $('connections-status').textContent = status;
+  const cards = JSON.stringify([data.available, data.providers, data.connections]);
+  // Leave the form alone while it has unsaved choices or the keyboard focus, unless the customer just acted on it.
+  const force = focus && focus !== 'approvals';
+  if (force || (cards !== renderedCards && !connectionsDirty && !$('connection-cards').contains(document.activeElement))) {
+    renderedCards = cards; connectionsDirty = false;
+    $('connection-cards').replaceChildren(...Object.keys(SERVICES).map(provider => serviceCard(provider, data)));
+  }
+  const approvals = JSON.stringify(data.approvals || []);
+  if (approvals !== renderedActionApprovals) { renderedActionApprovals = approvals; $('action-approval-list').replaceChildren(...(data.approvals || []).map(approvalCard)); }
+  $('action-approvals').hidden = !data.approvals?.length;
+  const activity = JSON.stringify(data.activity || []);
+  if (activity !== renderedActivity) { renderedActivity = activity; $('activity-list').replaceChildren(...(data.activity || []).map(activityItem)); }
+  $('activity').hidden = !data.activity?.length;
+  // The control the customer just used was replaced; put focus somewhere meaningful.
+  if (focus) (document.querySelector(`#connection-cards [data-provider="${focus}"] h3`) || $('connections-heading')).focus();
+}
+async function loadConnections(focus) {
+  if (!dashboardRoute || !account?.tenant_id || !account.pilot_enabled || account.setup_state !== 'ready') { $('connections').hidden = true; return; }
+  const id = refreshId, owner = account.account_id;
+  let data;
+  try { data = await api('/connections'); }
+  catch (error) { if (error.status === 409 && owner === account?.account_id) { $('connections').hidden = true; return; } throw error; }
+  // A reload the customer asked for must land even if the timer refresh started meanwhile.
+  if (focus ? owner !== account?.account_id : id !== refreshId) return;
+  renderConnections(data, focus);
+}
 function clearAccountFields() {
   csrf = emailChallenge = phoneChallenge = '';
   for (const id of ['login-form', 'code-form', 'profile-form', 'phone-form', 'phone-code-form']) $(id).reset();
@@ -112,7 +287,11 @@ function clearAccountFields() {
   for (const id of ['code-form', 'group-instructions', 'approval-panel', 'fallback', 'fallback-link']) $(id).hidden = true;
   for (const id of ['account-email', 'greeting', 'setup-status', 'state', 'status-text', 'trial-details', 'fallback-command', 'group-command', 'approvals', 'groups']) $(id).replaceChildren();
   $('fallback-link').removeAttribute('href');
-  renderedGroups = '';
+  renderedGroups = renderedCards = renderedActionApprovals = renderedActivity = '';
+  // A pending provider return belongs to the session that started it.
+  oauthReturn = null; connectionsDirty = false;
+  for (const id of ['connections', 'action-approvals', 'activity']) $(id).hidden = true;
+  for (const id of ['connection-cards', 'action-approval-list', 'activity-list', 'connections-status']) $(id).replaceChildren();
 }
 function signedOut() {
   refreshId++;
@@ -148,6 +327,12 @@ async function refresh() {
   }
   if (id === refreshId && account.trial_state && (!dashboardRoute || account.pilot_enabled)) {
     try { await loadApprovals(); } catch (error) { if (id === refreshId) notice(error.message, true); }
+  }
+  if (id === refreshId && dashboardRoute) {
+    let failure;
+    try { await finishOAuth(); } catch (error) { failure = error; }
+    try { await loadConnections(); } catch (error) { failure ||= error; }
+    if (failure && id === refreshId) notice(failure.message, true);
   }
 }
 action('login-form', async () => { const result = await api('/auth/start', {email: $('email').value, invitation, ...(claim ? {claim} : {})}); emailChallenge = result.challenge_id; $('email-code').value = ''; $('code-form').hidden = false; notice(result.status); $('email-code').focus(); });

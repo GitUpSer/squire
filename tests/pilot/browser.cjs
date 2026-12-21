@@ -85,6 +85,7 @@ async function signup(browser,email,phone,name,{fromDashboard=false}={}){
       assert.equal(dashboard.tenant_id,customer.account.tenant_id);
     }
     note('dashboard keeps each signed-in owner on their own account');
+    await require('./connections.cjs')(first.page,web,note);
     await first.page.route('**/api/v1/account',async route=>{
       const response=await route.fetch();
       await route.fulfill({response,json:{...await response.json(),setup_state:'setup_pending'}});

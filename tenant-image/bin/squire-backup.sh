@@ -172,6 +172,9 @@ export RESTIC_PASSWORD
 EXCLUDES=(
     --exclude "$TMPFS_DIR"
     --exclude "$HERMES_HOME/logs"
+    # Owned by squire-vault, mode 0700: restic (running as hermes) cannot read
+    # it and would report a failed backup. A restore means reconnecting services.
+    --exclude "$HERMES_HOME/.squire-vault"
     --exclude "*.sock"
     --exclude "*.pid"
     --exclude "postmaster.pid"

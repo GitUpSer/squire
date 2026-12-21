@@ -107,6 +107,8 @@ jobs:
         with:
           context: tenant-image/
           push: ${{ steps.meta.outputs.push == 'true' }}
+          # PR builds are loaded locally so the boot check below can run them.
+          load: ${{ steps.meta.outputs.push != 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: HINDSIGHT_VARIANT=${{ matrix.variant }}
           cache-from: |
@@ -114,6 +116,39 @@ jobs:
             type=gha,scope=tenant-${{ matrix.variant }}
           cache-to: type=gha,scope=tenant-${{ matrix.variant }},mode=max
           platforms: linux/amd64
+
+      # The vault only protects anything if s6 really starts it under its own
+      # user and the agent's user cannot read its state. Nothing short of
+      # booting the image proves that, so boot it. `sleep` replaces the normal
+      # entrypoint: only the s6 services matter here, not a working agent.
+      - name: Vault boots as its own user
+        if: steps.dockerfile-check.outputs.exists == 'true' && steps.meta.outputs.push != 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          key() { head -c 32 /dev/urandom | base64; }
+          docker run -d --name vault-boot -e SQUIRE_RUNTIME_KIND=dm -e SQUIRE_RUNTIME_ID=ci \
+            -e SQUIRE_VAULT_PUBKEY="$(key)" -e SQUIRE_DEK="$(key)" \
+            -e CONTROL_API_URL=http://127.0.0.1:9 -e SQUIRE_CONTROL_TOKEN=ci "$IMAGE" sleep 600
+          trap 'docker logs vault-boot 2>&1 | tail -80; docker rm -f vault-boot >/dev/null' EXIT
+          # Any HTTP answer on the agent port, asked as the agent's user, means it is up.
+          probe='import urllib.request, urllib.error
+          try: urllib.request.urlopen("http://127.0.0.1:8082/op/none", timeout=3)
+          except urllib.error.HTTPError: pass'
+          for _ in $(seq 30); do
+            if docker exec -u hermes vault-boot /opt/squire/venv/bin/python -c "$probe" 2>/dev/null; then up=1; break; fi
+            sleep 2
+          done
+          [ "${up:-}" = 1 ] || { echo "vault never answered on 127.0.0.1:8082"; exit 1; }
+          # [.] keeps this shell's own command line from matching the pattern.
+          owner="$(docker exec vault-boot sh -c 'for p in /proc/[0-9]*; do grep -qa "squire_vault[.]py" "$p/cmdline" 2>/dev/null && stat -c %U "$p"; done; true' | sort -u)"
+          [ "$owner" = squire-vault ] || { echo "vault runs as: ${owner:-nobody}"; exit 1; }
+          state="$(docker exec vault-boot stat -c '%U %a' /opt/data/.squire-vault)"
+          [ "$state" = "squire-vault 700" ] || { echo "vault state dir is: $state"; exit 1; }
+          if docker exec -u hermes vault-boot ls /opt/data/.squire-vault >/dev/null 2>&1; then
+            echo "the agent's user can read the vault's state"; exit 1
+          fi
 
   # ==========================================================================
   # Patch-overlay + container-contract checks (added in Task 0.2)
@@ -168,7 +203,7 @@ jobs:
           bash tenant-image/patches/apply-patches.sh "$HERMES_SOURCE"
           python -m pip install -r tenant-image/overlay/requirements-test.lock
           python -m pip install --no-deps -e tenant-image/overlay/plugin
-          python -m pytest tenant-image/overlay/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py -q --disable-warnings --maxfail=2
+          python -m pytest tenant-image/overlay/tests tenant-image/vault/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py -q --disable-warnings --maxfail=2
 
       - name: Verify founder transforms and encrypted backup restoration
         env:
@@ -261,7 +296,7 @@ jobs:
         if: steps.present.outputs.exists == 'true'
         run: |
           set -euo pipefail
-          python3 -m compileall -q tenant-image/bin tenant-image/tests
+          python3 -m compileall -q tenant-image/bin tenant-image/tests tenant-image/vault
           echo "python sources compile"
 
       - name: Templates parse (YAML / JSON)

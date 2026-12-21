@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# 125 tells s6 "down on purpose, do not restart" (upstream's pattern for its
+# optional dashboard service). Only when the vault is not meant to run here;
+# after a crash this exits 0 and s6 restarts it.
+if [ "${SQUIRE_RUNTIME_KIND:-}" != dm ] || [ -z "${SQUIRE_VAULT_PUBKEY:-}" ]; then
+    exit 125
+fi
+exit 0

@@ -57,6 +57,21 @@ class Settings(BaseSettings):
     resend_api_url: str = "https://api.resend.com"
     pilot_worker_enabled: bool = False
 
+    # -- Connected services (Calendar / GitHub on the dashboard) ------------
+    # Squire's own OAuth app credentials. They never leave control-api: tenants
+    # receive customer tokens only, and refresh through /v1/runtime/.../oauth/refresh.
+    # Empty = that provider shows as "not configured" on the dashboard.
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = Field(default="", repr=False)
+    github_app_client_id: str = ""
+    github_app_client_secret: str = Field(default="", repr=False)
+    # Only used to build the "install the app" link (github.com/apps/<slug>).
+    github_app_slug: str = ""
+    # base64 of a raw 32-byte Ed25519 seed. Signs every control-api -> vault
+    # request; tenants hold only the derived public key (SQUIRE_VAULT_PUBKEY), so
+    # nothing readable inside a tenant can forge a permission change.
+    vault_signing_key: str = Field(default="", repr=False)
+
     # -- Railway ------------------------------------------------------------
     railway_api_token: str = ""
     railway_graphql_url: str = "https://backboard.railway.com/graphql/v2"

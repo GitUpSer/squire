@@ -1,0 +1,16 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# Starts the connections vault. It starts as ROOT on purpose: the vault binds its
+# ports and prepares its directory (inside a volume the agent's user owns) through
+# no-follow handles, then drops to squire-vault itself. Doing that here in shell
+# would race the agent's user swapping paths. See main() in squire_vault.py.
+
+# Group runtimes and legacy tenants have no connections (finish returns 125).
+if [ "${SQUIRE_RUNTIME_KIND:-}" != dm ] || [ -z "${SQUIRE_VAULT_PUBKEY:-}" ]; then
+    exit 0
+fi
+
+cd /
+export SQUIRE_VAULT_DIR="${HERMES_HOME:-/opt/data}/.squire-vault"
+# -I: ignore PYTHON* variables and the user site dir (HOME is agent-writable).
+exec /opt/squire/venv/bin/python -I /opt/squire/vault/squire_vault.py

@@ -423,6 +423,16 @@ RUN --network=none runuser -u hermes -- /opt/squire/venv/bin/python /opt/squire/
 # ---------------------------------------------------------------------------
 COPY --chmod=0755 bin/ /opt/squire/bin/
 COPY supervisord.conf /opt/squire/supervisord.conf
+# Connections vault: holds the customer's Calendar/GitHub tokens and enforces
+# their permission settings. It runs as its OWN user so the agent (hermes) can
+# neither read the tokens nor change policy; no shell and no home because
+# nothing ever logs in as it. s6 starts it (vault/s6/squire-vault/run), not
+# supervisord, because supervisord runs as hermes and cannot switch users.
+# chmod here rather than trusting git's exec bits (the repo is authored on WSL).
+RUN useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin squire-vault
+COPY vault/squire_vault.py /opt/squire/vault/squire_vault.py
+COPY vault/s6/ /etc/s6-overlay/s6-rc.d/
+RUN chmod 0755 /etc/s6-overlay/s6-rc.d/squire-vault/run /etc/s6-overlay/s6-rc.d/squire-vault/finish
 # The baked ~/.hermes template. Seeded onto the (empty) volume on first boot
 # only — see bin/squire-entrypoint.sh. Never overwrites tenant-owned files.
 #
@@ -489,6 +499,7 @@ RUN /opt/squire/venv/bin/python -m py_compile \
         /opt/squire/bin/squire_connect.py \
         /opt/squire/bin/squire_codex_device.py \
         /opt/squire/bin/squire-llm-connect \
+        /opt/squire/vault/squire_vault.py \
  && chmod -R a+rX /opt/squire \
  && mkdir -p /opt/squire/run \
  && chown hermes:hermes /opt/squire/run

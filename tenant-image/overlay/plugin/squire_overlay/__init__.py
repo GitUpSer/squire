@@ -17,6 +17,8 @@ def register(ctx):
     if scope.kind=="dm":
         from .guardrails.policy import register as register_guardrails
         register_guardrails(ctx)
+    from .connections import register as register_connections
+    register_connections(ctx,scope)
     from .adapter import SquireAdapter,_current_event,standalone_send
     registration=ctx.register_platform("squire","Squire",SquireAdapter,lambda:True,
         validate_config=lambda _:bool(os.environ.get("SQUIRE_RUNTIME_ID")),
