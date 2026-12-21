@@ -55,7 +55,6 @@ module.exports = async function connectionsChecks(page, web, note) {
   assert.equal(page.url(), web + '/dashboard', 'the one-time code must leave the address bar');
   assert.deepEqual(sent('/google_calendar/complete').map(call => call.body), [{code: 'fixture-code', state: 'fixture-state'}]);
   assert.ok(sent('/google_calendar/complete')[0].csrf, 'completion carries the CSRF token');
-  await page.getByText('Old team (access removed)').waitFor();
   note('connect returns through the provider, completes once with the session, and cleans the address bar');
 
   // A first connection starts with everything usable switched on, without the owner saving anything.
@@ -65,6 +64,7 @@ module.exports = async function connectionsChecks(page, web, note) {
   const permissions = page.locator('details.permissions');
   assert.equal(await permissions.getAttribute('open'), null, 'permissions start collapsed');
   await permissions.locator('> summary', {hasText: 'Permissions · 1 of 2 calendars in use'}).click();
+  await page.getByText('Old team (access removed)').waitFor();
   const personal = page.locator('fieldset', {hasText: 'Personal'});
   assert.equal(await personal.getByLabel('Personal').isChecked(), true);
   assert.equal(await personal.getByLabel('Create events').isVisible(), false, 'each calendar\'s actions are collapsed too');
