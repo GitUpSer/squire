@@ -24,16 +24,23 @@ import squire_vault  # noqa: E402
 ACCESS, REFRESH, ACCESS2, CONTROL = "AT-SECRET-ONE", "RT-SECRET-ONE", "AT-SECRET-TWO", "c" * 40
 SECRETS = (ACCESS, REFRESH, ACCESS2, CONTROL)
 CAL, REPO = "primary@example.com", "acme/app"
+MINT = "ab" * 32  # what control-api derives for this runtime; only the vault may hold it
 EVENT = {"summary": "Lunch", "start": "2026-12-18T12:00:00Z", "end": "2026-12-18T13:00:00Z"}
 
 
 class Fake:
-    """Google, GitHub and control-api's refresh endpoint behind one port."""
+    """Google, GitHub and control-api's refresh and scoped-token endpoints behind one port."""
 
     def __init__(self):
         self.valid = {ACCESS}
         self.refresh_status = 200
-        self.installations = [{"id": 1}]
+        # Login cased unlike REPO's owner on purpose: GitHub names are case-insensitive.
+        self.installations = [{"id": 1, "account": {"login": "Acme"}, "html_url": "https://github.com/organizations/Acme/settings/installations/1",
+                               "permissions": {"issues": "write", "contents": "write", "pull_requests": "write"}}]
+        self.scoped_status = 200
+        self.scoped = set()  # repository-restricted tokens GitHub still accepts
+        self.probe_status = None  # what GitHub answers a restricted token instead (rate limit, outage)
+        self.minted = []  # every one ever issued
         self.gone = False  # the repository itself answers 404
         self.hang = False  # provider writes are received, then never answered in time
         self.calls = []  # (method, path, body)
@@ -80,7 +87,17 @@ class Fake:
                 return self.refresh_status, {"detail": "invalid_grant " + REFRESH}
             self.valid = {ACCESS2}
             return 200, {"access_token": ACCESS2, "refresh_token": None, "expires_at": 4000000000}
-        if auth.removeprefix("Bearer ") not in self.valid:
+        if path == "/v1/runtime/runtime-a/oauth/scoped":
+            if auth != "Bearer " + CONTROL or body.get("access_token") not in self.valid or body != {"access_token": body["access_token"], "repository": REPO, "mint_key": MINT}:
+                return 403, {}
+            if self.scoped_status != 200:
+                return self.scoped_status, {"detail": "refused " + body["access_token"]}
+            self.minted.append(f"SCOPED-TOKEN-{len(self.minted) + 1}")
+            self.scoped.add(self.minted[-1])
+            return 200, {"token": self.minted[-1]}
+        if self.probe_status and auth.removeprefix("Bearer ") in self.scoped:
+            return self.probe_status, {}
+        if auth.removeprefix("Bearer ") not in self.valid | self.scoped:
             return 401, {"message": "Bad credentials " + auth}
         if path == "/calendar/v3/users/me/calendarList":
             return 200, {"items": [{"id": CAL, "summary": "Personal", "accessRole": "owner"},
@@ -164,16 +181,30 @@ class Harness:
     def op(self, action, resource, **params):
         return self.agent("POST", "/op", {"action": action, "resource": resource, "params": params})[1]
 
-    def connect(self, provider, policies, identity="owner@example.com"):
+    def connect(self, provider, policies, identity="owner@example.com", mint=True):
+        self.mint = mint
         scopes = [squire_vault.EVENTS_SCOPE, squire_vault.LIST_SCOPE] if provider == "google_calendar" else []
-        assert self.admin("PUT", f"/v1/connections/{provider}", {"identity": identity, "scopes": scopes, "access_token": ACCESS,
-                                                                  "refresh_token": REFRESH, "expires_at": 4000000000}) == (200, {"ok": True})
+        status, answer = self.admin("PUT", f"/v1/connections/{provider}", {"identity": identity, "scopes": scopes, "access_token": ACCESS,
+                                                                            "refresh_token": REFRESH, "expires_at": 4000000000,
+                                                                            **({"mint_key": MINT} if mint and provider == "github" else {})})
+        assert status == 200 and answer["ok"] is True
         self.policies(provider, policies)
+        return answer
 
-    def policies(self, provider, policies):
+    def policies(self, provider, policies, resources=None):
         resource = CAL if provider == "google_calendar" else REPO
-        body = {"resources": [resource], "policies": {action: {resource: mode} for action, mode in policies.items()}}
-        assert self.admin("POST", f"/v1/connections/{provider}/settings", body) == (200, {"ok": True})
+        body = {"resources": [resource] if resources is None else resources, "policies": {action: {resource: mode} for action, mode in policies.items()}}
+        if provider == "github" and getattr(self, "mint", True):
+            body["mint_key"] = MINT  # control-api adds it to every GitHub save
+        status, answer = self.admin("POST", f"/v1/connections/{provider}/settings", body)
+        assert status == 200 and answer["ok"] is True
+        return answer
+
+    def git_token(self, repo=REPO):
+        return self.agent("POST", "/git-token", {"repo": repo})[1]
+
+    def minted(self):
+        return [call for call in self.fake.calls if call[1].endswith("/oauth/scoped")]
 
     def state(self):
         return self.admin("GET", "/v1/state")[1]
@@ -191,8 +222,10 @@ def h(tmp_path, monkeypatch, capfd):
         server.server_close()
     logs = "".join(capfd.readouterr())
     stored = (harness.dir / "vault.db").read_bytes() if (harness.dir / "vault.db").exists() else b""
-    for secret in SECRETS:  # holds for EVERY test: no token in a response, a log line or the state file
+    for secret in SECRETS:  # holds for EVERY test: none of the vault's own tokens in a response
         assert not any(secret in body for body in harness.bodies), secret
+    # Repository-restricted tokens are answers by design, but like the rest never a log line or plain on disk.
+    for secret in SECRETS + tuple(harness.fake.minted):
         assert secret not in logs, secret
         assert secret.encode() not in stored, secret
     assert "squire-vault: " in logs  # the capture really saw the vault's log lines
@@ -392,8 +425,8 @@ def test_disconnect_cancels_and_returns_the_token_to_revoke(h):
     h.connect("github", {"github.read": "auto"})
     pending = h.op("calendar.create_event", CAL, **EVENT)["approval_id"]
     assert h.admin("POST", "/v1/connections/google_calendar/disconnect", keep=False) == (200, {"ok": True, "revoke_token": REFRESH})
-    assert h.admin("POST", "/v1/connections/github/disconnect", keep=False) == (200, {"ok": True, "revoke_token": ACCESS})
-    assert h.admin("POST", "/v1/connections/github/disconnect") == (200, {"ok": True, "revoke_token": None})
+    assert h.admin("POST", "/v1/connections/github/disconnect", keep=False) == (200, {"ok": True, "revoke_token": ACCESS, "revoke_tokens": []})
+    assert h.admin("POST", "/v1/connections/github/disconnect") == (200, {"ok": True, "revoke_token": None, "revoke_tokens": []})
     assert h.decide(pending)[0] == 409 and h.fake.sent("POST") == []
     assert h.state() == {"connections": [], "approvals": [], "activity": []}
     assert h.op("calendar.create_event", CAL, **EVENT) == {"status": "denied", "reason": "not_connected"}
@@ -466,6 +499,7 @@ def test_the_agent_listener_only_talks_to_the_agents_own_tools(h):
     op = {"action": "github.read", "resource": REPO, "params": {"kind": "issues"}}
     # A web page can POST to loopback only without a JSON content type; rebinding arrives with another Host.
     assert h.send(h.agent_port, "POST", "/op", op, headers={"Content-Type": "text/plain"})[0] == 415
+    assert h.send(h.agent_port, "POST", "/git-token", {"repo": REPO}, headers={"Content-Type": "text/plain"})[0] == 415
     assert h.send(h.agent_port, "GET", "/capabilities", headers={"Host": "evil.example"})[0] == 403
     assert h.agent("POST", "/op", op)[1]["status"] == "done"
 
@@ -498,3 +532,123 @@ def test_a_state_file_that_is_not_a_file_is_refused(h):
     with pytest.raises(SystemExit):
         squire_vault.Vault(h.env)
     (h.dir / "vault.db").rmdir()
+
+
+def test_code_token_only_where_the_owner_turned_it_on(h):
+    h.connect("github", {"github.read": "auto", "github.update_issue": "auto"})
+    assert h.git_token() == {"status": "denied", "reason": "turned_off"}  # no policy = off
+    h.policies("github", {"github.code": "off"})
+    assert h.git_token() == {"status": "denied", "reason": "turned_off"}
+    assert h.git_token("acme/other")["reason"] == "resource_not_selected"
+    assert h.git_token("../../user")["status"] == "denied" and h.agent("POST", "/git-token", {})[1]["status"] == "denied"
+    assert h.minted() == []
+    # It is a switch: there is nothing to preview, so "Ask me first" does not exist for it.
+    assert h.admin("POST", "/v1/connections/github/settings", {"resources": [REPO], "policies": {"github.code": {REPO: "ask"}}})[0] == 422
+    assert h.policies("github", {"github.code": "auto"}) == {"ok": True, "revoke_tokens": []}
+    # Never through /op: the vault itself does nothing with code.
+    assert h.op("github.code", REPO) == {"status": "denied", "reason": "unknown action or resource"}
+
+    assert h.git_token() == {"status": "done", "token": "SCOPED-TOKEN-1"}
+    assert [call[2] for call in h.minted()] == [{"access_token": ACCESS, "repository": REPO, "mint_key": MINT}]
+    assert [(a["action"], a["resource"], a["mode"], a["outcome"], a["url"]) for a in h.state()["activity"]] == [("github.code", REPO, "auto", "done", None)]
+    assert b"SCOPED-TOKEN-1" not in (h.dir / "vault.db").read_bytes()
+    # Asked again: the stored one, checked against GitHub with that token, and nothing new minted or recorded.
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1" and len(h.minted()) == 1 and len(h.state()["activity"]) == 1
+    # A remote spelled with different casing is the same repository to GitHub.
+    assert h.git_token("Acme/APP")["token"] == "SCOPED-TOKEN-1" and len(h.minted()) == 1
+    restarted = squire_vault.Vault(h.env)  # and it survives a restart
+    assert restarted.git_token({"repo": REPO})["token"] == "SCOPED-TOKEN-1" and len(h.minted()) == 1
+
+    h.fake.scoped.clear()  # expired or revoked at GitHub
+    assert h.git_token()["token"] == "SCOPED-TOKEN-2" and len(h.minted()) == 2
+    assert h.state()["connections"][0]["code_pending"] == []
+
+
+def test_turning_code_off_hands_back_the_token_for_revocation(h):
+    h.connect("github", {"github.code": "auto"})
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    assert h.policies("github", {"github.code": "auto", "github.read": "auto"}) == {"ok": True, "revoke_tokens": []}  # still allowed
+    assert h.policies("github", {"github.read": "auto"}) == {"ok": True, "revoke_tokens": ["SCOPED-TOKEN-1"]}
+    assert h.git_token() == {"status": "denied", "reason": "turned_off"} and len(h.minted()) == 1
+    # control-api's revocation may have failed: the token is handed back on every save until
+    # GitHub itself says it is dead, and only then forgotten.
+    assert h.policies("github", {"github.read": "auto"})["revoke_tokens"] == ["SCOPED-TOKEN-1"]
+    h.fake.scoped.discard("SCOPED-TOKEN-1")
+    assert h.policies("github", {"github.read": "auto"})["revoke_tokens"] == [] and h.vault.all("SELECT * FROM issued") == []
+    h.policies("github", {"github.code": "auto"})
+    assert h.git_token()["token"] == "SCOPED-TOKEN-2"
+    assert h.policies("github", {}, resources=[]) == {"ok": True, "revoke_tokens": ["SCOPED-TOKEN-2"]}  # repository unticked
+    assert h.git_token()["reason"] == "resource_not_selected" and len(h.minted()) == 2
+    h.fake.scoped.discard("SCOPED-TOKEN-2")
+    # Settings of another service never touch GitHub's code tokens.
+    h.policies("github", {"github.code": "auto"})
+    assert h.git_token()["token"] == "SCOPED-TOKEN-3"
+    assert h.connect("google_calendar", {"calendar.create_event": "auto"}) == {"ok": True}
+    assert h.git_token()["token"] == "SCOPED-TOKEN-3" and len(h.minted()) == 3
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_a_token_github_has_not_declared_dead_is_never_forgotten(h, status):
+    # 403 is also GitHub's rate-limit answer, which the agent can provoke with the token it holds.
+    h.connect("github", {"github.code": "auto"})
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    h.fake.probe_status = status
+    assert h.git_token() == {"status": "failed", "result": {"error": "code access unavailable"}} and len(h.minted()) == 1
+    assert h.policies("github", {"github.read": "auto"})["revoke_tokens"] == ["SCOPED-TOKEN-1"]  # "Off" still reaches it
+
+
+def test_only_a_vault_that_was_given_the_minting_key_asks_for_tokens(h):
+    h.connect("github", {"github.code": "auto"}, mint=False)  # connected before code access existed
+    assert h.git_token() == {"status": "denied", "reason": "code_access_not_set_up"} and h.minted() == []
+    h.mint = True
+    h.policies("github", {"github.code": "auto"})  # any save delivers it
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    assert MINT.encode() not in (h.dir / "vault.db").read_bytes()
+
+
+def test_identity_change_and_disconnect_drop_code_tokens(h):
+    assert h.connect("github", {"github.code": "auto"}) == {"ok": True, "revoke_tokens": []}
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    assert h.connect("github", {"github.code": "auto"}) == {"ok": True}  # same account again: kept
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    assert h.connect("github", {"github.code": "auto"}, identity="someone-else") == {"ok": True, "revoke_tokens": ["SCOPED-TOKEN-1"]}
+    assert h.git_token()["token"] == "SCOPED-TOKEN-2"
+    assert h.admin("POST", "/v1/connections/github/disconnect", keep=False)[1]["revoke_tokens"] == ["SCOPED-TOKEN-2"]
+    assert h.git_token() == {"status": "denied", "reason": "not_connected"}
+    assert h.vault.all("SELECT * FROM issued") == [] and len(h.minted()) == 2
+
+
+def test_code_needs_the_apps_new_permissions_accepted(h):
+    h.fake.installations[0]["permissions"] = {"issues": "write", "contents": "read"}  # installed before code access existed
+    h.connect("github", {"github.code": "auto", "github.read": "auto"})
+    pending = [{"account": "Acme", "url": "https://github.com/organizations/Acme/settings/installations/1"}]
+    assert h.state()["connections"][0]["code_pending"] == pending
+    assert h.agent("GET", "/capabilities")[1]["connections"][0]["code_pending"] == pending
+    assert h.git_token() == {"status": "denied", "reason": "code_access_not_accepted"} and h.minted() == []
+    assert h.op("github.read", REPO, kind="issues")["status"] == "done"  # everything else still works
+    # A restart forgets the in-memory list; the next ask rebuilds it before answering.
+    assert squire_vault.Vault(h.env).git_token({"repo": REPO})["reason"] == "code_access_not_accepted"
+    # Only GitHub's own pages are ever offered as a link.
+    h.fake.installations[0]["html_url"] = "https://evil.example/x"
+    h.vault.listed.clear()
+    assert h.state()["connections"][0]["code_pending"] == [{"account": "Acme", "url": None}]
+
+    h.fake.installations[0]["permissions"] = {"contents": "write", "pull_requests": "write"}  # accepted on GitHub
+    h.vault.listed.clear()
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1" and h.state()["connections"][0]["code_pending"] == []
+
+
+def test_code_token_refusals_from_control_api_and_github(h):
+    h.connect("github", {"github.code": "auto"})
+    h.fake.scoped_status = 409
+    assert h.git_token() == {"status": "denied", "reason": "code_access_not_granted"}
+    h.fake.scoped_status = 500
+    assert h.git_token() == {"status": "failed", "result": {"error": "code access unavailable"}}
+    assert h.state()["activity"] == [] and h.vault.all("SELECT * FROM issued") == []
+    h.fake.scoped_status = 200
+    h.fake.valid = set()  # the vault's own token expired: refreshed first, and the fresh one is traded
+    assert h.git_token()["token"] == "SCOPED-TOKEN-1"
+    assert h.minted()[-1][2] == {"access_token": ACCESS2, "repository": REPO, "mint_key": MINT}
+    h.fake.scoped.clear()
+    h.fake.gone = True
+    assert h.git_token() == {"status": "denied", "reason": "access_removed"} and len(h.minted()) == 3

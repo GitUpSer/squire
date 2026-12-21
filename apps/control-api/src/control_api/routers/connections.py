@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import hashlib
+import hmac
 import secrets
 import time
 from datetime import timedelta
@@ -66,6 +67,13 @@ class Decision(Strict):
 class Refresh(Strict):
     provider: Provider
     refresh_token: str = Field(min_length=1, max_length=4096)
+
+
+class Scoped(Strict):
+    access_token: str = Field(min_length=1, max_length=4096)
+    # Exactly one owner/name: the two halves go to GitHub as `target` and `repositories`.
+    repository: str = Field(max_length=200, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    mint_key: str = Field(min_length=1, max_length=200)
 
 
 def own_tenant(account, session) -> Tenant:
@@ -136,6 +144,49 @@ def revoke(provider: str, token: str | None) -> bool:
         return result.status_code < 300
     except HTTPException:
         return False
+
+
+def mint_key(runtime_id: str) -> str:
+    """What a tenant's VAULT must present to mint a repository-restricted token.
+
+    Everything in a tenant's environment, the runtime credential included, is readable by
+    the agent. This value is delivered only over the signed channel to the vault, which keeps
+    it in its private state, so the agent cannot call the minting endpoint itself (to trade a
+    restricted token for another repository, or for a token the vault does not know about).
+    Derived instead of stored: nothing to migrate, and it rotates with the signing key.
+    """
+    secret = base64.b64decode(get_settings().vault_signing_key)
+    if not secret:  # an unset key must not become a guessable one
+        raise HTTPException(503, "this service is not configured")
+    return hmac.new(secret, b"squire-mint-v1:" + runtime_id.encode(), hashlib.sha256).hexdigest()
+
+
+def revoke_token(token: str) -> bool:
+    """Delete ONE GitHub token (a repository-restricted one), leaving the customer's grant alone. Never raises."""
+    pair = credentials("github")
+    if not pair:
+        return False
+    try:
+        status = provider_call("DELETE", f"https://api.github.com/applications/{pair[0]}/token", auth=pair,
+                               json={"access_token": token}, headers={"Accept": "application/vnd.github+json"}).status_code
+    except HTTPException:
+        return False
+    # 404/422: GitHub no longer knows the token, which is the outcome we wanted.
+    return status < 300 or status in {404, 422}
+
+
+def revoke_restricted(answer: dict) -> bool:
+    """Take `revoke_tokens` out of a vault answer and revoke each -> whether every one is now dead.
+
+    Popped before anything else so the tokens can never be passed on to the browser.
+    """
+    handed_back = answer.pop("revoke_tokens", None)
+    # The cap bounds how long one request can spend calling GitHub if a vault misbehaves.
+    for token in handed_back[:500] if isinstance(handed_back, list) else []:
+        # Stop at the first failure: during a GitHub outage each further call would only add a timeout.
+        if token and isinstance(token, str) and not revoke_token(token):
+            return False
+    return True
 
 
 @router.post("/connections/{provider}/start")
@@ -217,11 +268,15 @@ def complete(provider: Provider, body: Complete, request: Request, account=Depen
         if user.status_code >= 400 or not identity:
             raise HTTPException(409, "the sign-in could not be completed; try connecting again")
     try:
-        VaultClient(tenant).request("PUT", f"/v1/connections/{provider}", {"identity": str(identity)[:200], "scopes": scopes, **tokens(data)})
+        stored = VaultClient(tenant).request("PUT", f"/v1/connections/{provider}", {
+            "identity": str(identity)[:200], "scopes": scopes, **tokens(data),
+            **({"mint_key": mint_key(tenant_id)} if provider == "github" else {})})
     except HTTPException:
         # The agent never received these tokens; do not leave a live grant that nothing holds.
         revoke(provider, data["access_token"])
         raise
+    # Restricted tokens minted under the connection this sign-in just replaced.
+    revoke_restricted(stored)
     return {"connected": True}
 
 
@@ -244,12 +299,22 @@ def connections(response: Response, account=Depends(current_account), session: S
 
 @router.post("/connections/{provider}/settings")
 def settings(provider: Provider, body: ConnectionSettings, account=Depends(current_account), session: Session = Depends(get_session)):
-    return VaultClient(own_tenant(account, session)).request("POST", f"/v1/connections/{provider}/settings", body.model_dump())
+    tenant = own_tenant(account, session)
+    answer = VaultClient(tenant).request("POST", f"/v1/connections/{provider}/settings", {
+        **body.model_dump(), **({"mint_key": mint_key(tenant.id)} if provider == "github" else {})})
+    # Code access the customer just withdrew: the vault hands back the restricted tokens to kill.
+    # The vault keeps handing a token back on every save until GitHub reports it dead, so a
+    # failure here is retried by the customer's next change; say so instead of a plain "Saved".
+    if not revoke_restricted(answer):
+        answer["revoke_failed"] = True
+    return answer
 
 
 @router.post("/connections/{provider}/disconnect")
 def disconnect(provider: Provider, account=Depends(current_account), session: Session = Depends(get_session)):
-    token = VaultClient(own_tenant(account, session)).request("POST", f"/v1/connections/{provider}/disconnect").get("revoke_token")
+    answer = VaultClient(own_tenant(account, session)).request("POST", f"/v1/connections/{provider}/disconnect")
+    revoke_restricted(answer)  # the whole-grant revoke below is the backstop for any this misses
+    token = answer.get("revoke_token")
     # Best effort: the vault has already dropped its copy, so a provider outage must not fail the disconnect.
     return {"disconnected": True, "provider_revoked": revoke(provider, token)}
 
@@ -286,3 +351,34 @@ def refresh(runtime_id: str, body: Refresh, request: Request, session: Session =
         # Anything else (bad client secret, provider outage) is ours to fix, not a reason to make customers reconnect.
         raise HTTPException(503, "the service provider is temporarily unavailable")
     return tokens(data)
+
+
+@router.post("/runtime/{runtime_id}/oauth/scoped")
+def scoped(runtime_id: str, body: Scoped, request: Request, session: Session = Depends(get_session)):
+    """Called by a tenant's vault: trade the customer's GitHub token for one confined to a single repository."""
+    runtime = require_runtime(request, session, runtime_id)
+    if runtime.kind != "dm":
+        raise HTTPException(403, "groups cannot connect private services")
+    pair = credentials("github")
+    if not pair:
+        raise HTTPException(503, "this service is not configured")
+    # The runtime credential alone is not enough: see mint_key.
+    if not hmac.compare_digest(body.mint_key.encode(), mint_key(runtime_id).encode()):
+        raise HTTPException(403, "only the vault can request code access")
+    limit(session, "oauth-scoped:" + runtime_id, 240)
+    owner, name = body.repository.split("/")
+    # The new token can do ONLY what is listed here, in this one repository; it inherits nothing
+    # else from the customer's token. `workflows` is deliberately absent: the agent must not be
+    # able to change CI definitions.
+    response = provider_call("POST", f"https://api.github.com/applications/{pair[0]}/token/scoped", auth=pair,
+                             headers={"Accept": "application/vnd.github+json"},
+                             json={"access_token": body.access_token, "target": owner, "repositories": [name],
+                                   "permissions": {"contents": "write", "pull_requests": "write"}})
+    token = as_json(response).get("token")
+    if response.status_code < 300 and token and isinstance(token, str):
+        return {"token": token}
+    if response.status_code in {403, 404, 422}:
+        # The vault checked its own token first, so these mean the app or its installation lacks
+        # the permission or the repository. The vault reads 409 as "not granted".
+        raise HTTPException(409, "GitHub has not granted code access to this repository")
+    raise HTTPException(503, "the service provider is temporarily unavailable")

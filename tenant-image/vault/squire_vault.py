@@ -7,6 +7,10 @@ the tokens or change policy. Two listeners:
   admin  [::]:8081       control-api only; every request is Ed25519-signed
   agent  127.0.0.1:8082  the agent's tools; can only ASK, never grant
 
+The one credential that does reach the agent is a GitHub token restricted to a
+single repository, and only where the owner turned on "Edit and merge code"
+(see git_token). The long-lived tokens stay here.
+
 Trust notes worth keeping in mind when editing:
 
   * Nothing in this container's environment is secret from the agent (it can
@@ -69,9 +73,13 @@ ACTIONS = {  # action -> (provider, kind)
     "github.read": ("github", "read"),
     "github.update_issue": ("github", "write"),
     "github.close_issue": ("github", "write"),
+    # "Edit and merge code": not an operation the vault performs (so it is absent from
+    # FIELDS and /op refuses it) but a per-repository GitHub token handed out by /git-token.
+    "github.code": ("github", "token"),
 }
 STRICTNESS = {"off": 0, "ask": 1, "auto": 2}
 REPO_RE = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
+GITHUB_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS connection(provider TEXT PRIMARY KEY, identity TEXT, scopes TEXT,
@@ -86,6 +94,8 @@ CREATE TABLE IF NOT EXISTS approval(id TEXT PRIMARY KEY, provider TEXT, action T
 CREATE TABLE IF NOT EXISTS execution(id TEXT PRIMARY KEY, at INTEGER, provider TEXT, action TEXT,
     resource TEXT, mode TEXT, outcome TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS nonce(nonce TEXT PRIMARY KEY, at INTEGER);
+CREATE TABLE IF NOT EXISTS issued(repo TEXT PRIMARY KEY, token BLOB);
+CREATE TABLE IF NOT EXISTS secret(name TEXT PRIMARY KEY, value BLOB);
 """
 
 
@@ -296,6 +306,9 @@ class Vault:
         self.agent_turn = threading.Lock()
         self.agent_slots = threading.BoundedSemaphore(8)  # a flood gets 429s, not threads
         self.listed = {}  # provider -> monotonic time its resources were last fetched
+        # GitHub accounts whose installation has not accepted the app's code permissions yet:
+        # [{"account", "url"}]. In memory only; every repository listing rebuilds it.
+        self.code_pending = []
         self.db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
         try:
             fd = os.open(DB, os.O_RDONLY | os.O_NOFOLLOW)
@@ -397,7 +410,7 @@ class Vault:
         for attempt in (0, 1):
             headers = {"Authorization": "Bearer " + self.tokens(provider)["access_token"]}
             if provider == "github":
-                headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+                headers.update(GITHUB_HEADERS)
             status, data, answered = fetch(method, self.api[provider] + path, headers, body)
             if status != 401:
                 return status, data, answered
@@ -435,7 +448,19 @@ class Vault:
         status, data, _ = self.call("github", "GET", "/user/installations?per_page=100")
         if status != 200 or not isinstance(data, dict):
             raise Failed("failed", f"provider returned {status}")
-        installations = [item["id"] for item in data.get("installations", []) if type(item.get("id")) is int]
+        items = [item for item in data.get("installations", []) if type(item.get("id")) is int]
+        installations = [item["id"] for item in items]
+        # An installation keeps its OLD permissions until its account's owner accepts the
+        # app's new ones on GitHub; until then no code token can be minted for that account.
+        pending = []
+        for item in items:
+            granted, account, url = item.get("permissions"), item.get("account"), item.get("html_url")
+            login = account.get("login") if isinstance(account, dict) else None
+            if isinstance(login, str) and not (isinstance(granted, dict) and granted.get("contents") == "write"
+                                               and granted.get("pull_requests") == "write"):
+                # The dashboard renders `url` as a link: GitHub's own pages only.
+                pending.append({"account": login, "url": url if isinstance(url, str) and url.startswith("https://github.com/") else None})
+        self.code_pending = pending
         self.db.execute("UPDATE connection SET status=? WHERE provider='github'",
                         ("connected" if installations else "awaiting_installation",))
         found = {}
@@ -504,6 +529,53 @@ class Vault:
 
     def cancel_pending(self, where, *args):
         self.db.execute("UPDATE approval SET state='cancelled' WHERE state='pending' AND " + where, args)
+
+    def drop_issued(self):
+        """Forget every stored code token -> their plain values, for the caller to revoke.
+
+        Only for an account change or a disconnect, where the whole grant goes too.
+        """
+        dropped = [self.tokens_issued(row) for row in self.all("SELECT repo, token FROM issued")]
+        self.db.execute("DELETE FROM issued")
+        return dropped
+
+    def probe(self, repo, token):
+        """GitHub's answer to that token asking about its repository -> status, or None if unreachable."""
+        try:
+            return fetch("GET", f"{self.api['github']}/repos/{repo}", {**GITHUB_HEADERS, "Authorization": "Bearer " + token})[0]
+        except Failed:
+            return None
+
+    def withdrawn(self):
+        """Code tokens today's settings no longer allow -> the ones GitHub still accepts.
+
+        Forgetting a token does not kill it: control-api (which has the app's client
+        secret) revokes each one returned. A row is deleted only once GitHub itself
+        says the token is dead (401), so a revocation that failed is handed back again
+        by the next save instead of leaving a live token nobody remembers.
+        """
+        alive = []
+        for row in self.all("SELECT repo, token FROM issued"):
+            if self.mode_for("github.code", row["repo"], {}) == "auto":
+                continue
+            token = self.tokens_issued(row)
+            if self.probe(row["repo"], token) == 401:
+                self.db.execute("DELETE FROM issued WHERE repo=?", (row["repo"],))
+            else:
+                alive.append(token)
+        return alive
+
+    def keep_mint_key(self, body):
+        # control-api sends this with every signed GitHub connect and settings save. Only the
+        # vault can present it back (see git_token), so the agent cannot mint tokens itself.
+        key = body.get("mint_key")
+        if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key):
+            self.db.execute("INSERT OR REPLACE INTO secret VALUES('mint_key',?)",
+                            (squire_secrets.seal_bytes(self.dek, key.encode(), "vault:mint_key"),))
+
+    def tokens_issued(self, row):
+        # The repository is part of the seal's label, so a row cannot be passed off as another's.
+        return squire_secrets.unseal_bytes(self.dek, row["token"], "vault:issued:" + row["repo"]).decode()
 
     # ---- actions --------------------------------------------------------------
 
@@ -627,6 +699,68 @@ class Vault:
         except Failed as exc:
             return {"status": "failed", "result": {"error": exc.reason}}
 
+    def git_token(self, body):
+        """A GitHub token that works for `repo` only, for the agent's git and REST calls.
+
+        The vault's own token never leaves: control-api trades it at GitHub for one
+        restricted to this repository. One live token per repository is kept and
+        handed out again while GitHub still accepts it.
+        """
+        repo = body.get("repo")
+        try:
+            if not (isinstance(repo, str) and REPO_RE.fullmatch(repo)):
+                raise Denied("unknown repository")
+            self.refresh_resources("github")  # also rebuilds code_pending, which a restart empties
+            # GitHub ignores case in a remote's address; settings are stored under GitHub's own spelling.
+            listed = self.one("SELECT id FROM resource WHERE provider='github' AND lower(id)=lower(?)", repo)
+            repo = listed["id"] if listed else repo
+            if self.gate("github.code", repo, {}) != "auto":
+                raise Denied("turned_off")
+            if repo.split("/")[0].lower() in (item["account"].lower() for item in self.code_pending):
+                raise Denied("code_access_not_accepted")
+            row = self.one("SELECT repo, token FROM issued WHERE repo=?", repo)
+            if row:
+                token = self.tokens_issued(row)
+                # Asked with THAT token: proves it is neither expired nor revoked, and still reaches the repository.
+                status = self.probe(repo, token)
+                if status == 200:
+                    return {"status": "done", "token": token}
+                if status != 401:
+                    # Only 401 proves the token dead. An outage, a rate limit (403) or a hidden
+                    # repository (404) does not, and replacing a live token would leave one that
+                    # "Off" could never revoke. The agent can provoke a rate limit on purpose.
+                    raise Failed("failed", "code access unavailable")
+            key = self.one("SELECT value FROM secret WHERE name='mint_key'")
+            if not key:  # a connection made before code access existed: any settings save delivers it
+                raise Denied("code_access_not_set_up")
+            # With the vault's own token: refreshes it if expired and notices removed access.
+            self.github(repo, "GET")
+            try:
+                # shortcut: if this answer is lost after GitHub minted, nobody holds that token and
+                # nothing revokes it before it expires. Harmless while tokens expire; revisit if not.
+                status, answer, _ = fetch(
+                    "POST", f"{self.control_url}/v1/runtime/{quote(self.runtime_id, safe='')}/oauth/scoped",
+                    {"Authorization": "Bearer " + self.control_token},
+                    {"access_token": self.tokens("github")["access_token"], "repository": repo,
+                     "mint_key": squire_secrets.unseal_bytes(self.dek, key["value"], "vault:mint_key").decode()})
+            except Failed:
+                raise Failed("failed", "code access unavailable") from None
+            if status == 409:  # control-api's answer for "GitHub will not grant code access here"
+                raise Denied("code_access_not_granted")
+            token = answer.get("token") if status == 200 and isinstance(answer, dict) else None
+            if not (isinstance(token, str) and token):
+                raise Failed("failed", "code access unavailable")
+            self.db.execute("INSERT OR REPLACE INTO issued VALUES(?,?)",
+                            (repo, squire_secrets.seal_bytes(self.dek, token.encode(), "vault:issued:" + repo)))
+            # One activity row per token minted, not per use: the vault cannot see what git does with it.
+            self.db.execute("INSERT INTO execution VALUES(?,?,'github','github.code',?,'auto','done',NULL)",
+                            (secrets.token_hex(16), now(), repo))
+            return {"status": "done", "token": token}
+        except Denied as exc:
+            return {"status": "denied", "reason": exc.reason}
+        except Failed as exc:
+            return {"status": "failed", "result": {"error": exc.reason}}
+
     def op_status(self, approval_id):
         row = self.one("SELECT state, result FROM approval WHERE id=?", approval_id)
         if not row:
@@ -643,16 +777,20 @@ class Vault:
                 and (refresh is None or isinstance(refresh, str)) and (expires is None or type(expires) is int)):
             raise Api(422, "invalid connection")
         old = self.one("SELECT identity FROM connection WHERE provider=?", provider)
+        answer = {"ok": True}
+        self.keep_mint_key(body)
         if not old or old["identity"] != identity:  # a different account must not inherit selections
             self.db.execute("DELETE FROM resource WHERE provider=?", (provider,))
             self.db.execute("DELETE FROM policy WHERE provider=?", (provider,))
+            if provider == "github":  # nor the previous account's code tokens or pending notices
+                answer["revoke_tokens"], self.code_pending = self.drop_issued(), []
         self.cancel_pending("provider=?", provider)
         sealed = self.seal(provider, {"access_token": access, "refresh_token": refresh, "expires_at": expires})
         self.db.execute("INSERT INTO connection VALUES(?,?,?,'connected',1,?) ON CONFLICT(provider) DO UPDATE SET "
                         "identity=excluded.identity, scopes=excluded.scopes, status='connected', "
                         "version=connection.version+1, tokens=excluded.tokens", (provider, identity, json.dumps(scopes), sealed))
         self.listed.pop(provider, None)
-        return {"ok": True}
+        return answer
 
     def disconnect(self, provider):
         row = self.one("SELECT tokens FROM connection WHERE provider=?", provider)
@@ -666,6 +804,9 @@ class Vault:
         self.cancel_pending("provider=?", provider)
         # The row stays (without tokens) only so `version` keeps counting up across reconnects.
         self.db.execute("UPDATE connection SET status='disconnected', tokens=NULL, identity='', scopes='[]' WHERE provider=?", (provider,))
+        if provider == "github":
+            # Revoking the grant at GitHub covers these too; they are listed so the caller can make sure.
+            return {"ok": True, "revoke_token": revoke, "revoke_tokens": self.drop_issued()}
         return {"ok": True, "revoke_token": revoke}
 
     def settings(self, provider, body):
@@ -683,7 +824,9 @@ class Vault:
         for action, modes in policies.items():
             if ACTIONS.get(action, ("",))[0] != provider or not isinstance(modes, dict):
                 raise Api(422, "unknown action")
-            allowed = ("off", "auto") if ACTIONS[action][1] == "read" else ("off", "ask", "auto")
+            # Only a write can wait for approval: a read has nothing to preview, and a code
+            # token, once handed over, is used by git with nobody in between.
+            allowed = ("off", "ask", "auto") if ACTIONS[action][1] == "write" else ("off", "auto")
             for rid, mode in modes.items():
                 if rid not in resources or mode not in allowed:
                     raise Api(422, "invalid policy")
@@ -695,7 +838,12 @@ class Vault:
         for row in self.all("SELECT id, action, resource, params FROM approval WHERE state='pending' AND provider=?", provider):
             if row["resource"] not in resources or self.mode_for(row["action"], row["resource"], json.loads(row["params"])) == "off":
                 self.cancel_pending("id=?", row["id"])
-        return {"ok": True}
+        if provider != "github":
+            return {"ok": True}
+        self.keep_mint_key(body)
+        # "Off" must mean off now, not when the token expires: hand back every code token
+        # these settings no longer allow so control-api revokes it at GitHub.
+        return {"ok": True, "revoke_tokens": self.withdrawn()}
 
     def state(self, agent=False):
         for provider in ("google_calendar", "github"):
@@ -711,6 +859,8 @@ class Vault:
             connections.append({"provider": row["provider"], "identity": row["identity"], "status": row["status"],
                                 "scopes": json.loads(row["scopes"]), "version": row["version"],
                                 "resources": resources, "policies": policies})
+            if row["provider"] == "github":
+                connections[-1]["code_pending"] = self.code_pending
         if agent:
             return {"connections": connections}
         approvals = [{**{key: row[key] for key in ("id", "provider", "action", "resource", "state", "created_at", "expires_at")},
@@ -778,6 +928,8 @@ class Vault:
                 return self.state(agent=True)
             if (method, path) == ("POST", "/op"):
                 return self.op(body)
+            if (method, path) == ("POST", "/git-token"):
+                return self.git_token(body)
             match = re.fullmatch(r"/op/([0-9a-f]{32})", path)
             if match and method == "GET":
                 return self.op_status(match[1])

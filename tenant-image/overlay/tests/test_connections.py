@@ -39,6 +39,16 @@ def test_connection_tools_are_private_runtime_only(scope,monkeypatch,kind,expect
         assert "squire_action_status" in schema["description"] and "decided by the owner" in schema["description"]
 
 
+def test_agent_is_told_how_code_access_works(scope):
+    ctx=Ctx();connections.register(ctx,scope)
+    description=ctx.tools["squire_github"][1]["description"]
+    # Code never goes through the tool: git and a per-repository token do, and the token stays private.
+    for text in ("Edit and merge code","https://github.com/owner/name.git","/opt/squire/bin/squire-github-token owner/name","github.code","always inline","never be printed","workflow files"):
+        assert text in description
+    assert "edit and merge code" in connections.GUIDE and "pending permissions request" in connections.GUIDE
+    assert "changing code or pull requests" not in connections.GUIDE
+
+
 def test_tools_ask_the_vault_and_explain_approval(scope,vault):
     seen,answers=vault;ctx=Ctx();connections.register(ctx,scope)
     approval="ab"*16

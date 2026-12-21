@@ -9,6 +9,8 @@ module.exports = async function connectionsChecks(page, web, note) {
     providers: {google_calendar: {configured: true}, github: {configured: true, install_url: 'https://github.com/apps/squire-fixture/installations/new'}}};
   const calendar = () => ({provider: 'google_calendar', identity: 'owner@fixture.invalid', status: 'connected', scopes: [], version: 1, policies: {},
     resources: [{id: 'primary', name: 'Personal', selected: false, status: 'ok'}, {id: 'old', name: 'Old team', selected: false, status: 'access_removed'}]});
+  const github = () => ({provider: 'github', identity: 'octo-owner', status: 'connected', scopes: [], version: 1, policies: {},
+    resources: [{id: 'octo-owner/site', name: 'octo-owner/site', selected: false, status: 'ok'}, {id: 'octo-org/api', name: 'octo-org/api', selected: false, status: 'ok'}]});
   await page.route('**/api/v1/connections**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname.split('/api/v1/connections')[1];
     const body = request.method() === 'POST' ? request.postDataJSON() : undefined;
@@ -34,6 +36,15 @@ module.exports = async function connectionsChecks(page, web, note) {
         {id: 'e2', at: Date.now() / 1000, provider: 'google_calendar', action: 'calendar.create_event', resource: 'primary', mode: 'ask', outcome: 'done', url: 'https://calendar.google.com/event?eid=1'},
         {id: 'e1', at: Date.now() / 1000 - 60, provider: 'google_calendar', action: 'calendar.read_events', resource: 'primary', mode: 'auto', outcome: 'done', url: 'javascript:document.title="xss"'}];
       return route.fulfill({json: {state: 'done', outcome: 'done', url: 'https://calendar.google.com/event?eid=1'}});
+    }
+    // GitHub, as the vault behaves: code access is on or off, never held for approval.
+    if (path === '/github/complete') { vault.connections = [github()]; return route.fulfill({json: {connected: true}}); }
+    if (path === '/github/settings') {
+      if (Object.values(body.policies['github.code'] || {}).some(mode => !['off', 'auto'].includes(mode))) return route.fulfill({status: 422, json: {detail: 'github.code is off or auto'}});
+      const connection = vault.connections[0];
+      connection.policies = body.policies;
+      for (const resource of connection.resources) resource.selected = body.resources.includes(resource.id);
+      return route.fulfill({json: {ok: true}});
     }
     if (path === '/google_calendar/disconnect') { vault.connections = []; return route.fulfill({json: {disconnected: true, provider_revoked: true}}); }
     return route.fulfill({status: 404, json: {detail: 'unexpected connections request ' + path}});
@@ -155,6 +166,40 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.getByText('Google Calendar is disconnected.').waitFor();
   await page.getByRole('button', {name: 'Connect Google Calendar'}).waitFor();
   note('disconnect returns the service to not connected');
+
+  // GitHub code access. Return from GitHub's sign-in the way a first connection does.
+  await page.evaluate(() => sessionStorage.setItem('squire-oauth-provider', 'github'));
+  await page.goto(web + '/dashboard?code=github-code&state=github-state');
+  await page.getByText('Connected as octo-owner.').waitFor();
+  const repos = {'octo-owner/site': 'auto', 'octo-org/api': 'auto'};
+  assert.deepEqual(sent('/github/settings').map(call => call.body), [{resources: Object.keys(repos),
+    policies: {'github.read': repos, 'github.update_issue': repos, 'github.close_issue': repos, 'github.code': repos}}], 'a first GitHub connection switches code access on');
+  await page.locator('details.permissions > summary').click();
+  await page.getByText('without asking first').waitFor();
+  const site = page.locator('fieldset', {hasText: 'octo-owner/site'});
+  await site.locator('summary').click();
+  const code = site.getByLabel('Edit and merge code');
+  assert.deepEqual(await code.locator('option').allTextContents(), ['Off', 'On'], 'code access has no "Ask me first"');
+  assert.equal(await code.inputValue(), 'auto');
+  await code.selectOption('off');
+  await page.locator('#notice', {hasText: 'Saved.'}).waitFor();
+  assert.deepEqual(sent('/github/settings')[1].body.policies['github.code'], {'octo-owner/site': 'off', 'octo-org/api': 'auto'});
+  // A connection made before code access existed has no stored value: a repository already in use must read Off, not On.
+  delete vault.connections[0].policies['github.code'];
+  // The same refresh must notice that only code_pending changed.
+  vault.connections[0].code_pending = [{account: 'octo-org <img src=x onerror=document.title="xss">', url: 'https://github.com/organizations/octo-org/settings/installations/1'},
+    {account: 'octo-owner', url: 'https://github.com.attacker.invalid/settings'}, {account: 'octo-null', url: null}];
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  const waiting = page.locator('[data-provider="github"] > p', {hasText: 'GitHub is waiting for you to accept'});
+  await waiting.first().waitFor();
+  assert.equal(await waiting.count(), 3);
+  assert.match(await waiting.first().textContent(), /code permissions for octo-org <img.*cannot edit or merge code/);
+  assert.equal(await page.locator('[data-provider="github"] img').count(), 0, 'an account name is never parsed as HTML');
+  assert.deepEqual(await waiting.locator('a').evaluateAll(links => links.map(link => [link.textContent, link.href, link.rel])),
+    [['Review on GitHub', 'https://github.com/organizations/octo-org/settings/installations/1', 'noopener noreferrer']], 'only a github.com address becomes a link');
+  assert.equal(await page.locator('fieldset', {hasText: 'octo-org/api'}).getByLabel('Edit and merge code').inputValue(), 'off', 'a missing choice shows as Off');
+  assert.notEqual(await page.title(), 'xss');
+  note('GitHub code access is on or off, starts on for a first connection, and pending permissions are announced');
   await page.unroute('**/api/v1/connections**');
   await page.unroute('https://accounts.google.com/**');
 };

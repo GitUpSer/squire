@@ -423,6 +423,13 @@ RUN --network=none runuser -u hermes -- /opt/squire/venv/bin/python /opt/squire/
 # ---------------------------------------------------------------------------
 COPY --chmod=0755 bin/ /opt/squire/bin/
 COPY supervisord.conf /opt/squire/supervisord.conf
+# "Edit and merge code": git asks the connections vault (through this helper) for
+# a token restricted to the one repository being used, and gets one only where
+# the owner allowed it. System-wide because the agent's HOME lives on the volume.
+# useHttpPath makes git tell the helper WHICH repository; without it git sends
+# only the host and the helper stays silent.
+RUN git config --system credential.https://github.com.helper /opt/squire/bin/squire-github-token \
+ && git config --system credential.https://github.com.useHttpPath true
 # Connections vault: holds the customer's Calendar/GitHub tokens and enforces
 # their permission settings. It runs as its OWN user so the agent (hermes) can
 # neither read the tokens nor change policy; no shell and no home because
@@ -499,6 +506,7 @@ RUN /opt/squire/venv/bin/python -m py_compile \
         /opt/squire/bin/squire_connect.py \
         /opt/squire/bin/squire_codex_device.py \
         /opt/squire/bin/squire-llm-connect \
+        /opt/squire/bin/squire-github-token \
         /opt/squire/vault/squire_vault.py \
  && chmod -R a+rX /opt/squire \
  && mkdir -p /opt/squire/run \

@@ -22,6 +22,7 @@ from control_api.db import get_engine
 from control_api.models import Tenant, TenantStatus, utcnow
 from control_api.pilot_models import PilotAccount, PilotOAuthAttempt
 from control_api.pilot_security import issue_session, runtime_token
+from control_api.routers.connections import mint_key
 from test_pilot import account_client, pilot, runtime_state
 
 SEED = bytes(range(32))
@@ -394,3 +395,90 @@ def test_tokens_the_agent_never_received_are_revoked_at_the_provider(conn):
     response = finish(conn, begin(conn)[1]["state"])
     assert response.status_code == 503 and "SECRET" not in response.text
     assert parse_qs(revoked.calls.last.request.content.decode()) == {"token": ["ya29.ACCESS-SECRET"]}
+
+
+@respx.mock
+def test_scoped_token_is_dm_only_confined_to_one_repository_and_maps_refusals(conn, caplog):
+    caplog.set_level(logging.DEBUG)
+    with Session(get_engine()) as session:
+        runtime_state(session)
+        runtime_state(session, runtime="group-a", kind="group")
+    github = respx.post("https://api.github.com/applications/github-id/token/scoped").mock(
+        return_value=httpx.Response(200, json={"token": "ghu_SCOPED-SECRET", "expires_at": "2027-01-01T00:00:00Z", "user": {"login": "octocat"}}))
+    body = {"access_token": "ghu_ACCESS-SECRET", "repository": "octo-org/hello.world", "mint_key": mint_key("tenant-a")}
+    path = "/v1/runtime/tenant-a/oauth/scoped"
+    dm = {"authorization": "Bearer " + runtime_token("tenant-a", "control")}
+
+    assert conn.post(path, json=body).status_code == 401
+    assert conn.post(path, json=body, headers={"authorization": "Bearer " + runtime_token("tenant-a", "egress")}).status_code == 403
+    assert conn.post("/v1/runtime/group-a/oauth/scoped", json=body,
+                     headers={"authorization": "Bearer " + runtime_token("group-a", "control")}).status_code == 403
+    for bad in ("hello-world", "octo-org/hello/world", "octo-org/", "octo org/hello", "octo-org/hello?x=1", "o/" + "x" * 200):
+        assert conn.post(path, json={**body, "repository": bad}, headers=dm).status_code == 422
+    # The runtime credential is readable by the agent; only the vault holds this runtime's key.
+    for wrong in ("0" * 64, mint_key("group-a")):
+        assert conn.post(path, json={**body, "mint_key": wrong}, headers=dm).status_code == 403
+    assert mint_key("tenant-a") != mint_key("tenant-b") and re.fullmatch(r"[0-9a-f]{64}", mint_key("tenant-a"))
+    assert github.call_count == 0
+
+    response = conn.post(path, json=body, headers=dm)
+    assert response.status_code == 200 and response.json() == {"token": "ghu_SCOPED-SECRET"}
+    request = github.calls.last.request
+    assert request.headers["authorization"] == "Basic " + base64.b64encode(b"github-id:github-app-secret").decode()
+    # Exactly these two permissions: anything more (workflows above all) would widen what the agent can do.
+    assert json.loads(request.content) == {"access_token": "ghu_ACCESS-SECRET", "target": "octo-org", "repositories": ["hello.world"],
+                                           "permissions": {"contents": "write", "pull_requests": "write"}}
+
+    for status in (403, 404, 422):
+        github.mock(return_value=httpx.Response(status, json={"message": "refused"}))
+        assert conn.post(path, json=body, headers=dm).status_code == 409
+    for failure in (httpx.Response(500), httpx.Response(401), httpx.Response(200, json={"token": ""}), httpx.Response(200, text="not json")):
+        github.mock(return_value=failure)
+        assert conn.post(path, json=body, headers=dm).status_code == 503
+    github.mock(side_effect=httpx.ConnectError("down"))
+    assert conn.post(path, json=body, headers=dm).status_code == 503
+    for secret in ("ACCESS-SECRET", "SCOPED-SECRET", "app-secret"):
+        assert secret not in caplog.text
+
+
+@respx.mock
+def test_restricted_tokens_the_vault_hands_back_are_revoked_and_never_reach_the_browser(conn):
+    owner(conn)
+    deleted = respx.delete("https://api.github.com/applications/github-id/token").mock(return_value=httpx.Response(204))
+    grant = respx.delete("https://api.github.com/applications/github-id/grant").mock(return_value=httpx.Response(204))
+    handed_back = lambda *tokens: httpx.Response(200, json={"ok": True, "revoke_tokens": list(tokens)})  # noqa: E731
+    revoked = lambda: [json.loads(call.request.content) for call in deleted.calls]  # noqa: E731
+
+    # Non-strings are skipped rather than sent to GitHub.
+    saved = respx.post(vault() + "/v1/connections/github/settings").mock(return_value=handed_back("ghu_KILL-1", 7, "", "ghu_KILL-2"))
+    response = conn.post("/v1/connections/github/settings", json={"resources": ["a/b"], "policies": {}})
+    assert response.status_code == 200 and response.json() == {"ok": True}
+    # Every save (and every connect) delivers the vault its minting key over the signed channel.
+    assert json.loads(saved.calls.last.request.content)["mint_key"] == mint_key("tenant-a")
+    assert "KILL" not in response.text
+    assert revoked() == [{"access_token": "ghu_KILL-1"}, {"access_token": "ghu_KILL-2"}]
+    assert deleted.calls.last.request.headers["authorization"] == "Basic " + base64.b64encode(b"github-id:github-app-secret").decode()
+    assert grant.call_count == 0  # one repository's token, not the customer's whole connection
+
+    respx.post(GITHUB_TOKEN).mock(return_value=httpx.Response(200, json={"access_token": "ghu_ACCESS-SECRET", "scope": ""}))
+    respx.get("https://api.github.com/user").mock(return_value=httpx.Response(200, json={"login": "octocat"}))
+    respx.put(vault() + "/v1/connections/github").mock(return_value=handed_back("ghu_KILL-3"))
+    response = finish(conn, begin(conn, "github")[1]["state"], provider="github")
+    assert response.json() == {"connected": True} and revoked()[-1] == {"access_token": "ghu_KILL-3"}
+
+    # A GitHub outage must not fail the customer's own action, and still leaks nothing.
+    respx.post(vault() + "/v1/connections/github/disconnect").mock(
+        return_value=httpx.Response(200, json={"ok": True, "revoke_token": "ghu_WHOLE", "revoke_tokens": ["ghu_KILL-4"]}))
+    response = conn.post("/v1/connections/github/disconnect", json={})
+    assert response.json() == {"disconnected": True, "provider_revoked": True}
+    assert revoked()[-1] == {"access_token": "ghu_KILL-4"} and json.loads(grant.calls.last.request.content) == {"access_token": "ghu_WHOLE"}
+    # GitHub no longer knowing a token is the wanted outcome, not a failure.
+    deleted.mock(return_value=httpx.Response(404))
+    assert conn.post("/v1/connections/github/settings", json={"resources": ["a/b"], "policies": {}}).json() == {"ok": True}
+    deleted.mock(side_effect=httpx.ConnectError("down"))
+    before = len(deleted.calls)
+    response = conn.post("/v1/connections/github/settings", json={"resources": ["a/b"], "policies": {}})
+    # The choices are stored, but the customer is told the token may still work; the vault hands
+    # it back again on the next save. One failed call, not one timeout per token.
+    assert response.status_code == 200 and response.json() == {"ok": True, "revoke_failed": True}
+    assert len(deleted.calls) == before + 1
