@@ -11,10 +11,12 @@ if (params.has('invite') || params.has('claim')) history.replaceState(null, '', 
 // Returning from Google or GitHub: take the one-time code out of the address bar and history at once.
 const returned = new URLSearchParams(location.search);
 let oauthReturn = null;
-if (dashboardRoute && (returned.has('code') || returned.has('error'))) {
+if (dashboardRoute && (returned.has('code') || returned.has('error') || returned.has('setup_action'))) {
   const provider = sessionStorage.getItem('squire-oauth-provider');
-  sessionStorage.removeItem('squire-oauth-provider');
-  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error')};
+  // Set only by this tab's own click on the install-screen button; see finishOAuth.
+  const viaInstall = sessionStorage.getItem('squire-oauth-install') === '1';
+  sessionStorage.removeItem('squire-oauth-provider'); sessionStorage.removeItem('squire-oauth-install');
+  if (provider) oauthReturn = {provider, code: returned.get('code'), state: returned.get('state'), declined: returned.has('error'), setup: returned.get('setup_action'), viaInstall};
   history.replaceState(null, '', location.pathname);
 }
 if (dashboardRoute) {
@@ -139,11 +141,13 @@ function liveButton(label, className, handler) {
   });
   return button;
 }
-async function startConnection(provider) {
-  const { authorize_url } = await api(`/connections/${provider}/start`, {});
+// install: begin at GitHub's install screen (pick the account and repositories, then sign in) rather than a bare sign-in.
+async function startConnection(provider, install = false) {
+  const { authorize_url } = await api(`/connections/${provider}/start`, {install});
   if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. Nothing was connected.');
   // The provider's redirect does not say which service it was for.
   sessionStorage.setItem('squire-oauth-provider', provider);
+  if (install) sessionStorage.setItem('squire-oauth-install', '1'); else sessionStorage.removeItem('squire-oauth-install');
   location.assign(authorize_url);
 }
 async function endConnection(provider) {
@@ -153,47 +157,120 @@ async function endConnection(provider) {
   await loadConnections(provider);
   notice(result.provider_revoked ? `${name} is disconnected.` : `${name} is disconnected from your Squire. To finish, also remove Squire in your ${name} account’s connected apps.`);
 }
+// One full replacement of a service's choices; the vault rejects anything partial.
+function saveChoices(provider, choices) {
+  const policies = {};
+  for (const [resource, modes] of choices) for (const [action, mode] of Object.entries(modes)) (policies[action] ||= {})[resource] = mode;
+  return api(`/connections/${provider}/settings`, {resources: choices.map(([resource]) => resource), policies});
+}
+// The most a service allows. A first connection, and anything newly ticked, starts here.
+const allowAll = provider => Object.fromEntries(SERVICES[provider].actions.map(([action]) => [action, 'auto']));
+const awaitingDefaults = new Set();
+// Switch on everything for a first connection, once it has something to switch on. True when it did.
+async function applyDefaults(data) {
+  let applied = false;
+  for (const provider of [...awaitingDefaults]) {
+    const connection = (data.connections || []).find(item => item.provider === provider);
+    if (!data.available) continue;
+    // Gone, or the owner already chose something: the defaults no longer apply.
+    if (!connection || connection.resources?.some(resource => resource.selected)) { awaitingDefaults.delete(provider); continue; }
+    const usable = (connection.resources || []).filter(resource => resource.status !== 'access_removed');
+    if (!usable.length) continue;
+    awaitingDefaults.delete(provider);
+    await saveChoices(provider, usable.map(resource => [resource.id, allowAll(provider)]));
+    applied = true;
+  }
+  return applied;
+}
 async function finishOAuth() {
   const back = oauthReturn; oauthReturn = null;
   if (!back || !Object.hasOwn(SERVICES, back.provider) || !account?.tenant_id) return;
-  const name = SERVICES[back.provider].name;
+  const name = SERVICES[back.provider].name, find = data => (data.connections || []).find(item => item.provider === back.provider);
+  if (back.viaInstall && !back.declined && !(back.code && back.state) && (back.code || back.setup)) {
+    // Back from GitHub's install screen without a code we can tie to this session (GitHub may not
+    // return our state, or may skip its sign-in). Such a code is never used: sign in normally instead.
+    // Only after this tab's own click on the install button, so a crafted link cannot start a sign-in.
+    await startConnection('github');
+    return;
+  }
   if (back.declined || !back.code || !back.state) { notice(`${name} was not connected because the request was not approved.`); return; }
+  // Reconnecting keeps the owner's existing choices; only a first connection gets the defaults.
+  // An unreachable vault says nothing either way, so it must not be taken for "never connected".
+  const before = await api('/connections').catch(() => ({})), had = !before.available || find(before);
   await api(`/connections/${back.provider}/complete`, {code: back.code, state: back.state});
-  notice(`${name} is connected. Everything is off until you choose what your Squire may do below.`);
+  let opened = false;
+  if (!had) {
+    // Nothing to switch on yet (GitHub app not installed, or the agent did not answer): do it when they appear.
+    awaitingDefaults.add(back.provider);
+    try { opened = await applyDefaults(await api('/connections')); } catch { /* the connection itself succeeded */ }
+  }
+  notice(opened ? `${name} is connected and your Squire may use all of it. Open Permissions below to limit what it may do.` : `${name} is connected. Open Permissions below to choose what your Squire may use.`);
 }
-function settingsForm(provider, connection) {
-  const service = SERVICES[provider], form = el('form'), resources = connection.resources || [];
-  form.addEventListener('submit', event => event.preventDefault());
-  // Unsaved choices must survive the 10-second refresh.
-  form.addEventListener('change', () => { connectionsDirty = true; });
+// Which permission panels are open, so the 10-second refresh does not snap them shut.
+const openPanels = new Set();
+function panel(key, summary, className) {
+  const node = el('details', null, className); node.open = openPanels.has(key); node.append(el('summary', summary));
+  node.addEventListener('toggle', () => { node.open ? openPanels.add(key) : openPanels.delete(key); });
+  return node;
+}
+function settingsForm(provider, connection, installUrl) {
+  const service = SERVICES[provider], resources = connection.resources || [], owner = account?.account_id;
+  const used = resources.filter(resource => resource.selected).length;
+  const form = panel(provider, `Permissions · ${used} of ${resources.length} ${service.resources} in use`, 'permissions');
+  if (provider === 'github') {
+    const more = safeLink(installUrl, 'Add repositories or another GitHub account');
+    if (more) { const hint = el('p', 'Your Squire can only see repositories where the Squire app is installed. ', 'hint'); hint.append(more, '. New ones appear here within a minute.'); form.append(hint); }
+  }
   if (!resources.length) { form.append(el('p', `No ${service.resources} are available yet.`, 'hint')); return form; }
-  form.append(el('p', `Tick the ${service.resources} your Squire may use, then choose what it may do in each.`, 'hint'));
+  form.append(el('p', `Tick the ${service.resources} your Squire may use. Changes are saved as you make them.`, 'hint'));
+  let timer, queue = Promise.resolve();
+  const collect = () => [...form.querySelectorAll('fieldset')].filter(set => set.querySelector('input').checked)
+    .map(set => [set.querySelector('input').value, Object.fromEntries([...set.querySelectorAll('select')].map(select => [select.dataset.action, select.value]))]);
+  const save = () => {
+    // Saves run one after another so an older choice can never land after a newer one.
+    queue = queue.then(async () => {
+      if (owner !== account?.account_id) return;
+      const sent = collect();
+      try {
+        await saveChoices(provider, sent);
+        if (owner !== account?.account_id) return;
+        // Only when nothing changed meanwhile is the page level with the vault again.
+        if (JSON.stringify(sent) === JSON.stringify(collect())) connectionsDirty = false;
+        notice('Saved.');
+      } catch (error) {
+        if (owner !== account?.account_id) return;
+        // Show what is really in force rather than choices that did not save.
+        await loadConnections(provider).catch(() => { connectionsDirty = false; renderedCards = ''; });
+        notice(`Your ${service.name} choices could not be saved: ${error.message}`, true);
+      }
+    });
+  };
+  // Unsaved choices must survive the 10-second refresh; the short wait folds a burst of clicks into one save.
+  form.addEventListener('change', () => { connectionsDirty = true; clearTimeout(timer); timer = setTimeout(save, 400); });
+  const boxes = [];
   for (const resource of resources) {
-    const set = el('fieldset'), legend = el('legend'), tick = el('label', null, 'check'), box = el('input'), options = el('div');
+    const set = el('fieldset'), legend = el('legend'), tick = el('label', null, 'check'), box = el('input');
+    const options = panel(provider + '/' + resource.id, 'What your Squire may do');
     box.type = 'checkbox'; box.value = resource.id; box.checked = !!resource.selected;
     tick.append(box, el('span', resource.status === 'access_removed' ? `${resource.name} (access removed)` : resource.name));
     legend.append(tick); options.hidden = !box.checked;
     box.addEventListener('change', () => { options.hidden = !box.checked; });
+    if (resource.status !== 'access_removed') boxes.push(box);
     for (const [action, label, write] of service.actions) {
       const field = el('label', label), select = el('select'); select.dataset.action = action;
-      for (const [value, text] of write ? [['off', 'Off'], ['ask', 'Ask me first (recommended)'], ['auto', 'Allow automatically']] : [['off', 'Off'], ['auto', 'On']]) select.add(new Option(text, value));
-      select.value = connection.policies?.[action]?.[resource.id] || 'off';
+      for (const [value, text] of write ? [['off', 'Off'], ['ask', 'Ask me first'], ['auto', 'Allow automatically']] : [['off', 'Off'], ['auto', 'On']]) select.add(new Option(text, value));
+      // Something not yet ticked starts fully allowed when it is ticked; a ticked one shows what is in force.
+      select.value = connection.policies?.[action]?.[resource.id] || (resource.selected ? 'off' : 'auto');
       if (select.selectedIndex < 0) select.value = 'off';
       field.append(select); options.append(field);
     }
     set.append(legend, options); form.append(set);
   }
-  form.append(liveButton('Save choices', '', async () => {
-    const chosen = [], policies = {};
-    for (const set of form.querySelectorAll('fieldset')) {
-      const box = set.querySelector('input'); if (!box.checked) continue;
-      chosen.push(box.value);
-      for (const select of set.querySelectorAll('select')) (policies[select.dataset.action] ||= {})[box.value] = select.value;
-    }
-    await api(`/connections/${provider}/settings`, {resources: chosen, policies});
-    await loadConnections(provider);
-    notice(`Your ${service.name} choices are saved.`);
-  }));
+  if (boxes.some(box => !box.checked)) {
+    const all = el('button', `Use all ${service.resources}`, 'secondary'); all.type = 'button';
+    all.addEventListener('click', () => { for (const box of boxes) if (!box.checked) { box.checked = true; box.dispatchEvent(new Event('change', {bubbles: true})); } });
+    form.querySelector('fieldset').before(all);
+  }
   return form;
 }
 function serviceCard(provider, data) {
@@ -205,13 +282,17 @@ function serviceCard(provider, data) {
   const disconnect = () => liveButton('Disconnect', 'quiet', () => endConnection(provider));
   if (!data.available) status.textContent = 'Unavailable right now.';
   else if (!connection && !info.configured) status.textContent = 'Not available yet.';
+  else if (!connection && provider === 'github') {
+    status.textContent = 'Not connected. On GitHub you choose the account and the repositories your Squire may see. If GitHub shows Squire’s settings instead of bringing you back here, return to this page and use the second button.';
+    card.append(liveButton('Connect GitHub', 'secondary', () => startConnection(provider, true)), liveButton('Squire is already installed on my GitHub', 'quiet', () => startConnection(provider)));
+  }
   else if (!connection) { status.textContent = 'Not connected.'; card.append(connect('Connect ' + service.name)); }
   else if (connection.status === 'reconnect_required') { status.textContent = `Reconnect required. ${service.name} no longer accepts your Squire’s access for ${connection.identity}.`; card.append(connect('Reconnect ' + service.name), disconnect()); }
   else if (connection.status === 'awaiting_installation') {
     status.textContent = `Connected as ${connection.identity}. Awaiting organization approval: the Squire app is not yet installed on an account or organization you can use. `;
     const link = safeLink(info.install_url, 'Install or request the Squire app on GitHub'); if (link) status.append(link);
     card.append(disconnect());
-  } else { status.textContent = `Connected as ${connection.identity}.`; card.append(settingsForm(provider, connection), disconnect()); }
+  } else { status.textContent = `Connected as ${connection.identity}.`; card.append(settingsForm(provider, connection, info.install_url), disconnect()); }
   return card;
 }
 function previewRows(approval) {
@@ -274,7 +355,7 @@ async function loadConnections(focus) {
   if (!dashboardRoute || !account?.tenant_id || !account.pilot_enabled || account.setup_state !== 'ready') { $('connections').hidden = true; return; }
   const id = refreshId, owner = account.account_id;
   let data;
-  try { data = await api('/connections'); }
+  try { data = await api('/connections'); if (awaitingDefaults.size && await applyDefaults(data)) data = await api('/connections'); }
   catch (error) { if (error.status === 409 && owner === account?.account_id) { $('connections').hidden = true; return; } throw error; }
   // A reload the customer asked for must land even if the timer refresh started meanwhile.
   if (focus ? owner !== account?.account_id : id !== refreshId) return;
@@ -289,7 +370,7 @@ function clearAccountFields() {
   $('fallback-link').removeAttribute('href');
   renderedGroups = renderedCards = renderedActionApprovals = renderedActivity = '';
   // A pending provider return belongs to the session that started it.
-  oauthReturn = null; connectionsDirty = false;
+  oauthReturn = null; connectionsDirty = false; awaitingDefaults.clear();
   for (const id of ['connections', 'action-approvals', 'activity']) $(id).hidden = true;
   for (const id of ['connection-cards', 'action-approval-list', 'activity-list', 'connections-status']) $(id).replaceChildren();
 }

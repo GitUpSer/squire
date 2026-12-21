@@ -70,8 +70,8 @@ def verify_signature(request, runtime_id):
     public.verify(base64.b64decode(headers["x-squire-signature"]), signed.encode())  # raises InvalidSignature
 
 
-def begin(client, provider="google_calendar"):
-    response = client.post(f"/v1/connections/{provider}/start", json={})
+def begin(client, provider="google_calendar", install=False):
+    response = client.post(f"/v1/connections/{provider}/start", json={"install": install})
     assert response.status_code == 200, response.text
     url = urlsplit(response.json()["authorize_url"])
     return url, {key: values[0] for key, values in parse_qs(url.query).items()}
@@ -105,6 +105,15 @@ def test_start_requires_session_csrf_origin_and_a_ready_agent(conn):
     url, query = begin(conn, "github")
     assert (url.netloc, url.path) == ("github.com", "/login/oauth/authorize")
     assert query["client_id"] == "github-id" and "client_secret" not in query
+    # A first GitHub connection begins at the app's install screen and still carries a state.
+    url, query = begin(conn, "github", install=True)
+    assert (url.netloc, url.path) == ("github.com", "/apps/squire-test/installations/new")
+    assert set(query) == {"state"} and len(query["state"]) >= 32
+    assert begin(conn, "google_calendar", install=True)[0].netloc == "accounts.google.com"
+    # Without a configured app slug there is no install screen to send anyone to.
+    get_settings().github_app_slug = ""
+    assert begin(conn, "github", install=True)[0].path == "/login/oauth/authorize"
+    get_settings().github_app_slug = "squire-test"
 
 
 def test_unconfigured_provider_is_reported_not_started(conn, monkeypatch):

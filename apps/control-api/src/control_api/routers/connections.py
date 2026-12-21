@@ -43,6 +43,12 @@ INVALID_STATE = "this sign-in attempt is invalid or has expired; start again fro
 Short = Annotated[str, Field(min_length=1, max_length=200)]
 
 
+class Start(Strict):
+    # GitHub only: begin at the app's install screen, where the customer picks the account and
+    # repositories and GitHub then signs them in, instead of at a bare sign-in.
+    install: bool = False
+
+
 class Complete(Strict):
     code: str = Field(min_length=1, max_length=2048)
     state: str = Field(min_length=1, max_length=256)
@@ -133,7 +139,7 @@ def revoke(provider: str, token: str | None) -> bool:
 
 
 @router.post("/connections/{provider}/start")
-def start(provider: Provider, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
+def start(provider: Provider, body: Start, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
     tenant_id = own_tenant(account, session).id
     client_id, _ = configured(provider)
     account_id = account.id
@@ -153,6 +159,12 @@ def start(provider: Provider, request: Request, account=Depends(current_account)
                       "include_granted_scopes": "false", "scope": GOOGLE_SCOPES,
                       "code_challenge": challenge, "code_challenge_method": "S256"})
         return {"authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(query)}
+    slug = get_settings().github_app_slug
+    if body.install and slug:
+        # GitHub accepts a state here but does not document returning it after the sign-in that
+        # follows an install. If it comes back without it, the dashboard discards that code and
+        # starts a plain sign-in.
+        return {"authorize_url": f"https://github.com/apps/{slug}/installations/new?" + urlencode({"state": state})}
     return {"authorize_url": "https://github.com/login/oauth/authorize?" + urlencode(query)}
 
 
