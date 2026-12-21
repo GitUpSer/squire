@@ -129,7 +129,8 @@ jobs:
           set -euo pipefail
           key() { head -c 32 /dev/urandom | base64; }
           docker run -d --name vault-boot -e SQUIRE_RUNTIME_KIND=dm -e SQUIRE_RUNTIME_ID=ci \
-            -e SQUIRE_VAULT_PUBKEY="$(key)" -e SQUIRE_DEK="$(key)" "$IMAGE" sleep 600
+            -e SQUIRE_VAULT_PUBKEY="$(key)" -e SQUIRE_DEK="$(key)" \
+            -e CONTROL_API_URL=http://127.0.0.1:9 -e SQUIRE_CONTROL_TOKEN=ci "$IMAGE" sleep 600
           trap 'docker logs vault-boot 2>&1 | tail -80; docker rm -f vault-boot >/dev/null' EXIT
           # Any HTTP answer on the agent port, asked as the agent's user, means it is up.
           probe='import urllib.request, urllib.error
