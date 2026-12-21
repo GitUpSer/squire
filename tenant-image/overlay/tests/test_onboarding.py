@@ -22,6 +22,15 @@ def test_founder_policy_preserves_nontrial_identity(monkeypatch):
     assert 'do not restart onboarding' in context()['context']
 
 
+def test_only_the_private_agent_is_told_how_to_connect_services(monkeypatch):
+    monkeypatch.setenv('SQUIRE_RUNTIME_KIND','dm')
+    told=context()['context']
+    assert 'https://app.thesquire.co/dashboard' in told and 'Connected services' in told
+    assert 'Google Calendar' in told and 'GitHub' in told and 'Ask me first' in told
+    monkeypatch.setenv('SQUIRE_RUNTIME_KIND','group')
+    assert 'Connected services' not in context()['context']
+
+
 def test_actual_hermes_plugin_delivers_pilot_policy(hermes,scope):
     from hermes_cli.lifecycle import invoke_hook
     results=invoke_hook('pre_llm_call',platform='squire',session_id='owner-session',user_message='How much does it cost?')
