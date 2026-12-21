@@ -141,7 +141,8 @@ jobs:
             sleep 2
           done
           [ "${up:-}" = 1 ] || { echo "vault never answered on 127.0.0.1:8082"; exit 1; }
-          owner="$(docker exec vault-boot sh -c 'for p in /proc/[0-9]*; do grep -qa squire_vault.py "$p/cmdline" 2>/dev/null && stat -c %U "$p"; done; true' | sort -u)"
+          # [.] keeps this shell's own command line from matching the pattern.
+          owner="$(docker exec vault-boot sh -c 'for p in /proc/[0-9]*; do grep -qa "squire_vault[.]py" "$p/cmdline" 2>/dev/null && stat -c %U "$p"; done; true' | sort -u)"
           [ "$owner" = squire-vault ] || { echo "vault runs as: ${owner:-nobody}"; exit 1; }
           state="$(docker exec vault-boot stat -c '%U %a' /opt/data/.squire-vault)"
           [ "$state" = "squire-vault 700" ] || { echo "vault state dir is: $state"; exit 1; }
