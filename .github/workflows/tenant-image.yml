@@ -149,6 +149,18 @@ jobs:
           if docker exec -u hermes vault-boot ls /opt/data/.squire-vault >/dev/null 2>&1; then
             echo "the agent's user can read the vault's state"; exit 1
           fi
+          # "Edit and merge code" depends on git, run by the agent's user, finding the vault's
+          # credential helper. `|| true`: under `set -e` a failed lookup would exit without a message.
+          helper="$(docker exec -u hermes vault-boot git config --system --get credential.https://github.com.helper || true)"
+          [ "$helper" = /opt/squire/bin/squire-github-token ] || { echo "git's GitHub credential helper is: ${helper:-unset}"; exit 1; }
+          docker exec -u hermes vault-boot test -x "$helper" || { echo "the agent's user cannot run $helper"; exit 1; }
+          # Without useHttpPath git never tells the helper which repository, and it stays silent.
+          paths="$(docker exec -u hermes vault-boot git config --system --get credential.https://github.com.useHttpPath || true)"
+          [ "$paths" = true ] || { echo "credential.https://github.com.useHttpPath is: ${paths:-unset}"; exit 1; }
+          # Run it once as git would (nothing is connected, so it must answer nothing and exit 0):
+          # catches a broken interpreter line, which git would report only as "could not read Username".
+          printf 'protocol=https\nhost=github.com\npath=a/b.git\n' | docker exec -i -u hermes vault-boot "$helper" get >/dev/null \
+            || { echo "the credential helper failed to run"; exit 1; }
 
   # ==========================================================================
   # Patch-overlay + container-contract checks (added in Task 0.2)
@@ -203,7 +215,7 @@ jobs:
           bash tenant-image/patches/apply-patches.sh "$HERMES_SOURCE"
           python -m pip install -r tenant-image/overlay/requirements-test.lock
           python -m pip install --no-deps -e tenant-image/overlay/plugin
-          python -m pytest tenant-image/overlay/tests tenant-image/vault/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py -q --disable-warnings --maxfail=2
+          python -m pytest tenant-image/overlay/tests tenant-image/vault/tests tenant-image/tests/test_restored_home.py tenant-image/tests/test_pg0_prestart.py tenant-image/tests/test_hindsight_codex.py tenant-image/tests/test_github_token.py -q --disable-warnings --maxfail=2
 
       - name: Verify founder transforms and encrypted backup restoration
         env:

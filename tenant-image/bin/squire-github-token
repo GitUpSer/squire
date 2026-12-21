@@ -1,0 +1,86 @@
+#!/opt/squire/venv/bin/python
+"""squire-github-token — a GitHub token for ONE repository, from the connections vault.
+
+The vault hands one out only where the owner turned on "Edit and merge code"
+for that repository in their dashboard. Two ways to call it:
+
+  squire-github-token owner/name   print the token (for GitHub REST calls); exit 1 with
+                                   the reason on stderr when there is none
+  squire-github-token get          git credential helper (wired up system-wide in the
+                                   Dockerfile): reads git's key=value lines on stdin
+
+As a credential helper it stays silent and exits 0 whenever it has nothing to
+offer, so git simply moves on to its other credential sources.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.request
+
+DASHBOARD = os.environ.get("SQUIRE_DASHBOARD_URL", "https://app.thesquire.co/dashboard")
+
+
+def ask(repo):
+    """Ask the vault -> (token, None) or (None, one-line reason for a human)."""
+    port = os.environ.get("SQUIRE_VAULT_AGENT_PORT", "8082")
+    # The vault's agent listener insists on this content type and Host (see its handler).
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/git-token", method="POST", data=json.dumps({"repo": repo}).encode(),
+                                     headers={"Content-Type": "application/json", "Host": f"127.0.0.1:{port}"})
+    try:
+        # No proxy: loopback only. The vault serialises provider calls, hence the long timeout.
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=120) as response:
+            answer = json.loads(response.read(65536))
+    except (OSError, ValueError):
+        return None, f"GitHub code access for {repo} is not available right now. Try again later."
+    if not isinstance(answer, dict):
+        answer = {}
+    token = answer.get("token")
+    # No whitespace: a line break would let the value add fields to git's credential protocol.
+    if answer.get("status") == "done" and isinstance(token, str) and token.split() == [token]:
+        return token, None
+    if answer.get("status") != "denied":
+        return None, f"GitHub code access for {repo} is not available right now. Try again later."
+    if answer.get("reason") == "code_access_not_accepted":
+        return None, (f"No code access to {repo}: GitHub is waiting for the owner to accept the Squire app's new permissions "
+                      f"for that account. The owner must accept them on GitHub; {DASHBOARD} links to the request.")
+    if answer.get("reason") in ("turned_off", "resource_not_selected"):
+        return None, (f"No code access to {repo}: the owner must allow \"Edit and merge code\" "
+                      f"for that repository at {DASHBOARD}.")
+    return None, f"No code access to {repo} ({answer.get('reason')}). The owner can check the GitHub connection at {DASHBOARD}."
+
+
+def credential():
+    """git credential `get`: answer only for an https://github.com/owner/name remote."""
+    asked = dict(line.rstrip("\n").partition("=")[::2] for line in sys.stdin if "=" in line)
+    # `path` is there because the Dockerfile sets credential.https://github.com.useHttpPath.
+    parts = asked.get("path", "").split("/")
+    if asked.get("protocol") != "https" or asked.get("host") != "github.com" or len(parts) < 2:
+        return
+    token, reason = ask(f"{parts[0]}/{parts[1].removesuffix('.git')}")
+    if token:
+        print(f"username=x-access-token\npassword={token}")
+    else:
+        print("squire-github-token: " + reason, file=sys.stderr)
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("usage: squire-github-token owner/name", file=sys.stderr)
+        return 2
+    if argv[0] in ("get", "store", "erase"):  # git's helper verbs; nothing is ever stored here
+        if argv[0] == "get":
+            credential()
+        return 0
+    token, reason = ask(argv[0])
+    if token:
+        print(token)
+        return 0
+    print("squire-github-token: " + reason, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

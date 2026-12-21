@@ -117,9 +117,12 @@ async function loadApprovals() {
   }
 }
 // ---- Connected services (Calendar, GitHub). Server data is only ever placed with textContent. ----
+// actions: [id, label, write]. A write action can be held for approval ("Ask me first"); the rest are only Off or On.
+// github.code is deliberately not a write action: the agent pushes with git directly, so no single change can be paused.
 const SERVICES = {
   google_calendar: {name: 'Google Calendar', resources: 'calendars', actions: [['calendar.read_events', 'Read events'], ['calendar.create_event', 'Create events', true], ['calendar.invite_guests', 'Invite guests', true]]},
-  github: {name: 'GitHub', resources: 'repositories', actions: [['github.read', 'Read issues and pull requests'], ['github.update_issue', 'Update issue details', true], ['github.close_issue', 'Close or reopen issues', true]]}
+  github: {name: 'GitHub', resources: 'repositories', actions: [['github.read', 'Read issues and pull requests'], ['github.update_issue', 'Update issue details', true], ['github.close_issue', 'Close or reopen issues', true], ['github.code', 'Edit and merge code']],
+    note: 'Edit and merge code lets Squire push commits and open and merge pull requests in that repository without asking first. Protect important branches with GitHub’s branch protection rules.'}
 };
 const ACTION_LABELS = Object.fromEntries(Object.values(SERVICES).flatMap(service => service.actions.map(([id, label]) => [id, label])));
 // The only places a Connect button may send the browser, whatever the API answers.
@@ -223,6 +226,7 @@ function settingsForm(provider, connection, installUrl) {
   }
   if (!resources.length) { form.append(el('p', `No ${service.resources} are available yet.`, 'hint')); return form; }
   form.append(el('p', `Tick the ${service.resources} your Squire may use. Changes are saved as you make them.`, 'hint'));
+  if (service.note) form.append(el('p', service.note, 'hint'));
   let timer, queue = Promise.resolve();
   const collect = () => [...form.querySelectorAll('fieldset')].filter(set => set.querySelector('input').checked)
     .map(set => [set.querySelector('input').value, Object.fromEntries([...set.querySelectorAll('select')].map(select => [select.dataset.action, select.value]))]);
@@ -232,11 +236,11 @@ function settingsForm(provider, connection, installUrl) {
       if (owner !== account?.account_id) return;
       const sent = collect();
       try {
-        await saveChoices(provider, sent);
+        const saved = await saveChoices(provider, sent);
         if (owner !== account?.account_id) return;
         // Only when nothing changed meanwhile is the page level with the vault again.
         if (JSON.stringify(sent) === JSON.stringify(collect())) connectionsDirty = false;
-        notice('Saved.');
+        notice(saved.revoke_failed ? 'Saved, but GitHub did not confirm that code access was switched off. Change any setting again in a minute to retry.' : 'Saved.', !!saved.revoke_failed);
       } catch (error) {
         if (owner !== account?.account_id) return;
         // Show what is really in force rather than choices that did not save.
@@ -292,7 +296,16 @@ function serviceCard(provider, data) {
     status.textContent = `Connected as ${connection.identity}. Awaiting organization approval: the Squire app is not yet installed on an account or organization you can use. `;
     const link = safeLink(info.install_url, 'Install or request the Squire app on GitHub'); if (link) status.append(link);
     card.append(disconnect());
-  } else { status.textContent = `Connected as ${connection.identity}.`; card.append(settingsForm(provider, connection, info.install_url), disconnect()); }
+  } else {
+    status.textContent = `Connected as ${connection.identity}.`;
+    // Accounts where the Squire app's code permissions still await the customer's acceptance on GitHub.
+    for (const pending of connection.code_pending || []) {
+      const waiting = el('p', `GitHub is waiting for you to accept Squire’s code permissions for ${pending.account}. Until you accept, your Squire cannot edit or merge code in that account’s repositories. `);
+      // safeLink admits any https address; this one must lead to GitHub and nowhere else.
+      const link = pending.url && safeLink(pending.url, 'Review on GitHub'); if (link?.origin === 'https://github.com') waiting.append(link);
+      card.append(waiting);
+    }
+    card.append(settingsForm(provider, connection, info.install_url), disconnect()); }
   return card;
 }
 function previewRows(approval) {
