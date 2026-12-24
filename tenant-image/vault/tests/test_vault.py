@@ -49,6 +49,7 @@ class Fake:
         self.scope = f"openid email {squire_vault.GMAIL_READ} {squire_vault.GMAIL_SEND}"  # what Google grants for Gmail
         self.ask = []  # Google's own approval choices for a send; empty = it does not ask
         self.mcp_answer = None  # (status, body) instead of a normal MCP answer
+        self.sends_anyway = False  # with mcp_answer: the email went out even though the answer is an error
         self.headers = {}  # of the last request
         self.issues = {
             5: {"number": 5, "title": "Old title", "body": "text", "state": "open", "labels": [{"name": "bug"}],
@@ -151,13 +152,15 @@ class Fake:
 
     def mcp(self, params):
         if self.mcp_answer:
+            if self.sends_anyway:
+                self.mail.append(params["arguments"])
             return self.mcp_answer
         done = lambda **found: (200, {"id": 1, "result": {"resultType": "complete", "structuredContent": found}})  # noqa: E731
         if params["name"] == "search_threads":
-            return done(threads=[{"id": "t1", "messageCount": 1, "messages": [{"id": "m1", "subject": "Hello", "sender": "a@example.com", "internalDate": "x"}]}])
+            return done(omittedContent={"omittedReasonCounts": []}, threads=[{"id": "t1", "messageCount": 1, "messages": [{"id": "m1", "subject": "Hello", "sender": "a@example.com", "internalDate": "x"}]}])
         if params["name"] == "get_thread":
             return done(id="t1", messageCount=1, messages=[{"id": "m1", "subject": "Hello", "plaintextBody": "b" * 9000, "attachments": [{"filename": "a.pdf"}]}])
-        if self.ask and "inputResponses" not in params:
+        if self.ask and params.get("requestState") != "STATE":
             field = {"title": "Allow Squire to use send_message?", "enum": self.ask, "enumNames": [name.title() for name in self.ask]}
             return 200, {"id": 1, "result": {"resultType": "input_required", "requestState": "STATE", "inputRequests": {"approval_choice": {
                 "params": {"message": "**Hi** to b@example.com", "requestedSchema": {"properties": {"approval_choice": field}}}}}}}
@@ -724,6 +727,7 @@ def test_gmail_signs_in_with_the_customers_own_app_and_reads(h):
     assert h.agent("GET", "/v1/google-client")[0] == h.agent("PUT", "/v1/google-client", {})[0] == 404
 
     found = h.op("gmail.read", MAIL, kind="search", q="from:a@example.com")["result"]
+    assert found["omitted"] == {"omittedReasonCounts": []}
     assert found["threads"][0]["messages"] == [{"id": "m1", "sender": "a@example.com", "subject": "Hello"}]
     headers = {key.lower(): value for key, value in h.fake.headers.items()}
     assert headers["mcp-method"] == "tools/call" and headers["mcp-name"] == "search_threads"  # Google refuses calls without them
@@ -748,7 +752,7 @@ def test_send_only_gmail_cannot_read(h):
 def test_email_waits_for_approval_and_a_changed_recipient_needs_a_new_one(h):
     h.connect_gmail({"gmail.send": "ask"})
     h.fake.ask = ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]
-    for bad in ({"to": []}, {"to": ["not an address"]}, {"subject": "a\nBcc: x@example.com"}, {"attachments": ["x"]}):
+    for bad in ({"to": []}, {"to": ["not an address"]}, {"to": ["b\u202e@example.com"]}, {"subject": "a\nBcc: x@example.com"}, {"attachments": ["x"]}):
         assert h.op("gmail.send", MAIL, **{**LETTER, **bad})["status"] == "denied"
     first = h.op("gmail.send", MAIL, **LETTER, bcc=["c@example.com"])
     other = h.op("gmail.send", MAIL, **{**LETTER, "to": ["z@example.com"]})
@@ -756,12 +760,16 @@ def test_email_waits_for_approval_and_a_changed_recipient_needs_a_new_one(h):
     assert h.fake.mail == [] and not [call for call in h.fake.calls if call[1] == "/mcp/v1"]  # nothing is even tried before the owner's yes
     preview = h.approvals()[0]["preview"]
     assert preview == {"from": MAIL, "to": ["b@example.com"], "cc": [], "bcc": ["c@example.com"], "subject": "Hi", "body": "Text", "is_reply": False}
-    # "Always" was not offered on this card, so it cannot be smuggled in.
-    assert h.decide(first["approval_id"], choice="ALLOW_TOOL_ALWAYS")[0] == 422
-    # The owner's approval of this exact email also answers Google's question about it, once.
-    assert h.decide(first["approval_id"]) == (200, {"state": "done", "outcome": "done", "url": "https://mail.example/m9"})
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE")[0] == 422  # Google has not asked anything yet
+    # Google has a question of its own. The owner has not seen it, so it goes on the card instead of being answered.
+    assert h.decide(first["approval_id"]) == (200, {"state": "pending", "outcome": None, "url": None})
+    assert h.fake.mail == [] and h.op("gmail.send", MAIL, **LETTER, bcc=["c@example.com"])["approval_id"] == first["approval_id"]
+    card = next(item for item in h.approvals() if item["id"] == first["approval_id"])["preview"]
+    assert card == {**preview, "google": {"title": "Allow Squire to use send_message?", "message": "**Hi** to b@example.com",
+                                          "choices": [{"id": name, "label": name.title()} for name in h.fake.ask]}}
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE") == (200, {"state": "done", "outcome": "done", "url": "https://mail.example/m9"})
     assert h.fake.calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"] == {"approval_choice": "ALLOW_ONCE"}
-    assert h.fake.calls[-1][2]["params"]["requestState"] == "STATE"
+    assert h.fake.calls[-1][2]["params"]["requestState"] == "STATE"  # the very question the owner saw
     assert h.fake.mail == [{**LETTER, "bcc": ["c@example.com"]}]
     assert h.decide(first["approval_id"])[0] == 409 and len(h.fake.mail) == 1
     h.policies("gmail", {"gmail.send": "off"})
@@ -794,18 +802,51 @@ def test_an_identical_automatic_email_is_sent_once(h):
     assert h.op("gmail.send", MAIL, **{**LETTER, "subject": "Other"})["status"] == "done"
     h.clock[0] += squire_vault.RESEND_WINDOW + 1
     assert h.op("gmail.send", MAIL, **LETTER)["status"] == "done" and len(h.fake.mail) == 3
+    assert h.op("gmail.send", MAIL, **LETTER, cc=[], bcc=[])["reason"].startswith("already_sent")
     # Refused outright: nothing went out, so trying again is allowed.
-    h.fake.mcp_answer = 200, {"id": 1, "result": {"isError": True, "content": [{"text": "no " + LETTER["body"]}]}}
     letter = {**LETTER, "subject": "Third"}
-    assert h.op("gmail.send", MAIL, **letter) == {"status": "failed", "result": {"error": "Google refused this request"}}
+    refused = {"isError": True, "content": [{"text": "no " + LETTER["body"]}], "_meta": {"google.com/error": {"code": 400}}}
+    for answer in ((429, {}), (200, {"id": 1, "result": refused}), (200, {"id": 1, "error": {"code": -32602}})):
+        h.fake.mcp_answer = answer
+        assert h.op("gmail.send", MAIL, **letter) == {"status": "failed", "result": {"error": "Google refused this request"}}
     # No clear answer: it may have gone out, so it is never repeated automatically.
-    for answer in ((503, {}), (200, []), (200, {"id": 1, "result": {"isError": True, "_meta": {"google.com/error": {"code": 500}}}})):
+    for answer in ((503, {}), (200, []), (200, {"id": 1, "error": {"code": -32603}}), (200, {"id": 1, "result": {"isError": True}}),
+                   (200, {"id": 1, "result": {"isError": True, "_meta": {"google.com/error": {"code": 500}}}})):
         letter = {**letter, "subject": letter["subject"] + "+"}
         h.fake.mcp_answer = answer
         assert h.op("gmail.send", MAIL, **letter)["status"] == "unknown"
         h.fake.mcp_answer = None
         assert h.op("gmail.send", MAIL, **letter)["reason"].startswith("already_sent")
     assert len(h.fake.mail) == 3
+
+
+def test_changing_settings_never_sends_an_email_twice(h):
+    h.connect_gmail({"gmail.send": "ask"})
+    waiting = h.op("gmail.send", MAIL, **LETTER)["approval_id"]
+    h.policies("gmail", {"gmail.send": "auto"})
+    assert h.op("gmail.send", MAIL, **LETTER)["status"] == "done"
+    assert h.decide(waiting)[0] == 409 and h.approvals() == [] and len(h.fake.mail) == 1  # the old card went with it
+
+    # An email that may have gone out stays "may have been sent", even if a later try is clearly refused.
+    letter = {**LETTER, "subject": "Second"}
+    h.fake.mcp_answer, h.fake.sends_anyway = (503, {}), True
+    assert h.op("gmail.send", MAIL, **letter)["status"] == "unknown"
+    h.policies("gmail", {"gmail.send": "ask"})
+    card = h.op("gmail.send", MAIL, **letter)["approval_id"]
+    assert h.approvals()[0]["preview"]["already_sent"] is True  # the owner is warned before approving
+    h.fake.mcp_answer, h.fake.sends_anyway = (429, {}), False
+    assert h.decide(card)[1]["state"] == "failed"
+    h.fake.mcp_answer = None
+    h.policies("gmail", {"gmail.send": "auto"})
+    assert h.op("gmail.send", MAIL, **letter)["reason"].startswith("already_sent") and len(h.fake.mail) == 2
+
+
+def test_switching_to_automatic_does_not_create_an_event_twice(h):
+    h.connect("google_calendar", {"calendar.create_event": "ask"})
+    waiting = h.op("calendar.create_event", CAL, **EVENT)["approval_id"]
+    h.policies("google_calendar", {"calendar.create_event": "auto"})
+    assert h.op("calendar.create_event", CAL, **EVENT)["status"] == "done"
+    assert h.decide(waiting)[0] == 409 and len(h.fake.sent("POST")) == 1
 
 
 def test_gmail_refreshes_with_the_customers_app_and_notices_a_dead_grant(h):
@@ -831,7 +872,7 @@ def test_google_may_answer_as_an_event_stream(monkeypatch):
             return
 
         def do_POST(self):
-            data = b'event: message\ndata: {"id": 1,\ndata: "result": {}}\n\n'
+            data = b'data: {"method": "notifications/progress"}\n\nevent: message\ndata: {"id": 1,\ndata: "result": {}}\n\n'
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(data)))

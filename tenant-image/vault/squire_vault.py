@@ -92,6 +92,8 @@ MCP_VERSION = "2026-07-28"
 MCP_META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION,
             "io.modelcontextprotocol/clientInfo": {"name": "Squire", "version": "1"},
             "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}}
+# JSON-RPC errors that mean the call was turned away before it ran (bad request, headers or capability).
+MCP_REFUSED = (-32700, -32600, -32601, -32602, -32020, -32021)
 GITHUB_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 
 SCHEMA = """
@@ -138,7 +140,7 @@ class Asked(Exception):
     """Google wants the owner's own yes before it acts; nothing has been done yet."""
 
     def __init__(self, question):
-        self.question = question
+        self.question = question  # title, message and choices for the owner; state goes back to Google unread
 
 
 def now():
@@ -231,7 +233,9 @@ def fetch(method, url, headers, body=None, form=False):
         # A write that may have left the box is "unknown": the caller must not repeat it.
         raise Failed("failed" if unsent or method == "GET" else "unknown", "provider did not answer") from None
     if answered.get("Content-Type", "").startswith("text/event-stream"):  # MCP may wrap its one answer in an event
-        raw = b"".join(line[5:] for line in raw.splitlines() if line.startswith(b"data:"))
+        events = [b"".join(line[5:] for line in event.splitlines() if line.startswith(b"data:"))
+                  for event in re.split(rb"\r?\n\r?\n", raw)]
+        raw = next((event for event in reversed(events) if event), b"")  # progress notices may come before the answer
     try:
         return status, (json.loads(raw) if raw else None), answered
     except ValueError:
@@ -255,7 +259,7 @@ CHECKS = {
     "time": _is_time,
     "tz": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", v),
     "rules": lambda v: _strings(v, 20, 500, lambda s: s.startswith(("RRULE:", "EXRULE:", "RDATE", "EXDATE"))),
-    "emails": lambda v: _strings(v, 100, 254, lambda s: re.fullmatch(r"[^@\s,<>]+@[^@\s,<>]+", s)),
+    "emails": lambda v: _strings(v, 100, 254, lambda s: s.isascii() and s.isprintable() and re.fullmatch(r"[^@\s,<>]+@[^@\s,<>]+", s)),
     "line": lambda v: isinstance(v, str) and len(v) <= 500 and not re.search(r"[\r\n]", v),
     "id": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v),
     "page": lambda v: isinstance(v, str) and 0 < len(v) <= 1000,
@@ -302,8 +306,10 @@ def clean(action, params):
         raise Denied("invalid_params: summary is required")
     if action == "gmail.read" and out["kind"] == "thread" and "thread_id" not in out:
         raise Denied("invalid_params: thread_id is required")
-    if action == "gmail.send" and not out["to"]:
-        raise Denied("invalid_params: to is required")
+    if action == "gmail.send":
+        if not out["to"]:
+            raise Denied("invalid_params: to is required")
+        out = {key: value for key, value in out.items() if value != []}  # no cc and an empty cc are the same email
     return out
 
 
@@ -489,44 +495,44 @@ class Vault:
                 self.refresh(provider)
         raise self.reconnect_required(provider)
 
-    def mcp(self, provider, tool, arguments, choice=None):
+    def mcp(self, provider, tool, arguments, answer=None):
         """One Google MCP tool call -> its structured result.
 
-        Google may answer with a question instead of acting. That answer is the owner's
-        to give, so without a `choice` it is raised as Asked; with one (what the owner
-        pressed in the dashboard) the same call is repeated once carrying it.
+        Google may reply with a question instead of acting. Answering is the owner's
+        job, so it is raised as Asked. `answer` is what the owner chose for a question
+        they were shown: {"state": that question's state, "choice": ...}. Google ties the
+        state to these exact arguments, so it cannot approve anything else.
         """
         params = {"name": tool, "arguments": arguments, "_meta": MCP_META}
-        for answering in (False, True):
-            status, data, _ = self.call(provider, "POST", "/mcp/v1", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, {
-                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_VERSION,
-                "Mcp-Method": "tools/call", "Mcp-Name": tool})
-            result = data.get("result") if isinstance(data, dict) else None
-            if status >= 500 or (status < 300 and not isinstance(result, dict)
-                                 and not (isinstance(data, dict) and "error" in data)):
-                raise Failed("unknown", "Google did not confirm the outcome")  # it may have acted
-            if status >= 300 or not isinstance(result, dict):
-                raise Failed("failed", f"provider returned {status}")
-            if result.get("resultType") != "input_required":
-                break
+        if answer:
+            params.update(requestState=answer["state"], inputResponses={
+                "approval_choice": {"action": "accept", "content": {"approval_choice": answer["choice"]}}})
+        status, data, _ = self.call(provider, "POST", "/mcp/v1", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, {
+            "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MCP_VERSION,
+            "Mcp-Method": "tools/call", "Mcp-Name": tool})
+        data = data if isinstance(data, dict) else {}
+        result, error = data.get("result"), data.get("error")
+        if 300 <= status < 500 or (isinstance(error, dict) and error.get("code") in MCP_REFUSED):
+            raise Failed("failed", "Google refused this request")
+        if status >= 500 or not isinstance(result, dict):
+            raise Failed("unknown", "Google did not confirm the outcome")  # it may have acted
+        if result.get("resultType") == "input_required":
             try:
                 ask = result["inputRequests"]["approval_choice"]["params"]
-                field, state = ask["requestedSchema"]["properties"]["approval_choice"], result["requestState"]
+                field = ask["requestedSchema"]["properties"]["approval_choice"]
                 question = {"title": str(field.get("title") or "")[:500], "message": str(ask.get("message") or "")[:5000],
                             "choices": [{"id": str(key), "label": str(label)[:100]} for key, label in
-                                        zip(field["enum"], field.get("enumNames") or field["enum"])]}
+                                        zip(field["enum"], field.get("enumNames") or field["enum"])], "state": result["requestState"]}
             except (KeyError, TypeError, AttributeError):
                 raise Failed("failed", "Google asked something Squire does not understand") from None
-            if choice is None:
-                raise Asked(question)
-            if answering or choice not in (item["id"] for item in question["choices"]):
-                raise Failed("failed", "Google did not accept the approval")
-            params = {**params, "requestState": state, "inputResponses": {
-                "approval_choice": {"action": "accept", "content": {"approval_choice": choice}}}}
+            raise Asked(question)
         if result.get("isError"):
-            # The type only: Google's text can quote the message being sent.
+            # Google may leave the code out; then nothing says the action did not happen.
+            # Its text is never passed on: it can quote the message being sent.
             code = ((result.get("_meta") or {}).get("google.com/error") or {}).get("code")
-            raise Failed("unknown" if type(code) is int and code >= 500 else "failed", "Google refused this request")
+            if type(code) is int and 400 <= code < 500:
+                raise Failed("failed", "Google refused this request")
+            raise Failed("unknown", "Google reported a problem and did not confirm the outcome")
         found = result.get("structuredContent")
         if not isinstance(found, dict):
             try:
@@ -745,19 +751,26 @@ class Vault:
             raise Denied("google_requires_confirmation_to_read") from None
         return {"threads": [{"thread_id": item.get("id"), "message_count": item.get("messageCount"),
                              "messages": [slim(message, False) for message in item.get("messages", [])]}
-                            for item in data.get("threads", [])], "next_page_token": data.get("nextPageToken")}
+                            for item in data.get("threads", [])], "next_page_token": data.get("nextPageToken"),
+                **({"omitted": data["omittedContent"]} if "omittedContent" in data else {})}  # withheld by Google; the owner should hear
 
-    def gmail_send(self, params, choice):
+    def recently_sent(self, phash):
+        return self.one("SELECT at FROM sent WHERE phash=? AND at>?", phash, now() - RESEND_WINDOW)
+
+    def gmail_send(self, params, answer):
         names = {"to": "to", "cc": "cc", "bcc": "bcc", "subject": "subject", "body": "body", "reply_thread_id": "replyThreadId"}
         phash = fingerprint(params)
+        earlier = self.recently_sent(phash)
         # Written down BEFORE sending, so a crash or a lost answer still counts as sent (see op).
         self.db.execute("INSERT OR REPLACE INTO sent VALUES(?,?)", (phash, now()))
         self.save()
         try:
-            data = self.mcp("gmail", "send_message", {names[key]: value for key, value in params.items()}, choice)
+            data = self.mcp("gmail", "send_message", {names[key]: value for key, value in params.items()}, answer)
         except (Asked, Denied, Failed) as exc:
-            if getattr(exc, "outcome", None) != "unknown":
+            if getattr(exc, "outcome", None) != "unknown":  # this try sent nothing, but an earlier one may have
                 self.db.execute("DELETE FROM sent WHERE phash=?", (phash,))
+                if earlier:
+                    self.db.execute("INSERT INTO sent VALUES(?,?)", (phash, earlier["at"]))
             raise
         return {"id": data.get("id"), "thread_id": data.get("threadId"), "url": data.get("viewUrl")}
 
@@ -789,11 +802,11 @@ class Vault:
         self.github(repo, "PATCH", f"/issues/{params['number']}", after)
         return {"number": params["number"], "url": current["url"]}
 
-    def execute(self, action, resource, params, mode, before=None, choice=None):
+    def execute(self, action, resource, params, mode, before=None, answer=None):
         """Send one write, once, and record it -> (outcome, result, url). Asked passes through unrecorded."""
         try:
             result = (self.calendar_create(resource, params) if action == "calendar.create_event"
-                      else self.gmail_send(params, choice) if action == "gmail.send"
+                      else self.gmail_send(params, answer) if action == "gmail.send"
                       else self.github_write(resource, params, before))
             outcome = "done"
         except Failed as exc:
@@ -816,7 +829,8 @@ class Vault:
                     "changes": {key: {"before": current[key], "after": value} for key, value in params.items() if key != "number"}}
         if action == "gmail.send":
             return {"from": resource, "to": params["to"], "cc": params.get("cc", []), "bcc": params.get("bcc", []),
-                    "subject": params["subject"], "body": params["body"], "is_reply": "reply_thread_id" in params}
+                    "subject": params["subject"], "body": params["body"], "is_reply": "reply_thread_id" in params,
+                    **({"already_sent": True} if self.recently_sent(fingerprint(params)) else {})}
         name = self.one("SELECT name FROM resource WHERE provider='google_calendar' AND id=?", resource)["name"]
         guests = params.get("attendees", [])
         return {"calendar": name, "title": params["summary"], "start": params["start"], "end": params["end"],
@@ -844,17 +858,17 @@ class Vault:
             row = self.one("SELECT id, expires_at, preview FROM approval WHERE state='pending' AND action=? AND resource=? "
                            "AND version=? AND phash=?", action, resource, version, phash)
             if mode == "auto" and not (row and "google" in json.loads(row["preview"])):
-                if action == "gmail.send" and self.one("SELECT 1 FROM sent WHERE phash=? AND at>?", phash, now() - RESEND_WINDOW):
+                if action == "gmail.send" and self.recently_sent(phash):
                     raise Denied("already_sent: this exact email was sent, or may have been, in the last hour")
+                if row:  # asked for while it was "ask": doing it now must not leave a card that would do it again
+                    self.cancel_pending("id=?", row["id"])
+                    row = None
                 try:
                     outcome, result, _ = self.execute(action, resource, params, "auto")
                     return {"status": outcome, "result": result}
                 except Asked as exc:  # "automatic" here still needs the owner's yes at Google
                     question = exc.question
             if row:  # the same request asked again is the same approval
-                if question:
-                    self.db.execute("UPDATE approval SET preview=? WHERE id=?",
-                                    (json.dumps({**json.loads(row["preview"]), "google": question}), row["id"]))
                 return {"status": "approval_required", "approval_id": row["id"], "expires_at": row["expires_at"]}
             if self.one("SELECT count(*) AS n FROM approval WHERE state='pending'")["n"] >= MAX_PENDING:
                 raise Denied("too many approvals are already waiting for the owner")
@@ -1070,6 +1084,8 @@ class Vault:
         approvals = [{**{key: row[key] for key in ("id", "provider", "action", "resource", "state", "created_at", "expires_at")},
                       "preview": json.loads(row["preview"])}
                      for row in self.all("SELECT * FROM approval WHERE state='pending' ORDER BY created_at")]
+        for approval in approvals:
+            approval["preview"].get("google", {}).pop("state", None)
         activity = [dict(row) for row in self.all("SELECT * FROM execution ORDER BY at DESC, rowid DESC LIMIT 50")]
         return {"connections": connections, "approvals": approvals, "activity": activity, "google_client": bool(self.google_client())}
 
@@ -1085,12 +1101,13 @@ class Vault:
             self.db.execute("UPDATE approval SET state='denied' WHERE id=?", (approval_id,))
             return {"state": "denied", "outcome": None, "url": None}
         params, preview = json.loads(row["params"]), json.loads(row["preview"])
-        # What to tell Google if it asks. A plain approval covers this one action only; the wider
-        # "always" answers count only when Google offered them and the owner picked one.
-        choice = body.get("choice") or "ALLOW_ONCE"
-        offered = [item["id"] for item in preview.get("google", {}).get("choices", [])]
-        if choice != "ALLOW_ONCE" and (choice not in offered or not str(choice).startswith("ALLOW_")):
-            raise Api(422, "invalid choice")
+        # Google's own question is answered only once it is on the card, with a choice Google offered.
+        question, answer = preview.get("google"), None
+        choice = body.get("choice") or ("ALLOW_ONCE" if question else None)
+        if choice:
+            if not question or not str(choice).startswith("ALLOW_") or choice not in [item["id"] for item in question["choices"]]:
+                raise Api(422, "invalid choice")
+            answer = {"state": question["state"], "choice": choice}
         try:  # settings may have changed since it was requested; today's settings decide
             self.gate(row["action"], row["resource"], params, row["version"])
         except Denied:
@@ -1100,7 +1117,12 @@ class Vault:
         self.db.execute("UPDATE approval SET state='unknown' WHERE id=?", (approval_id,))
         self.save()
         before = {key: change["before"] for key, change in preview["changes"].items()} if "changes" in preview else None
-        outcome, result, url = self.execute(row["action"], row["resource"], params, "ask", before, choice)
+        try:
+            outcome, result, url = self.execute(row["action"], row["resource"], params, "ask", before, answer)
+        except Asked as exc:  # nothing was sent: the card now carries Google's question and waits for the owner again
+            self.db.execute("UPDATE approval SET state='pending', preview=?, expires_at=? WHERE id=?",
+                            (json.dumps({**preview, "google": exc.question}), now() + APPROVAL_TTL, approval_id))
+            return {"state": "pending", "outcome": None, "url": None}
         self.db.execute("UPDATE approval SET state=?, result=? WHERE id=?", (outcome, json.dumps(result), approval_id))
         return {"state": outcome, "outcome": outcome, "url": url}
 
