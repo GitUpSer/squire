@@ -78,6 +78,7 @@ class Decision(Strict):
     decision: Literal["approve", "deny"]
     # Which of Google's own answers the owner pressed, when the vault passed on a question from Google.
     choice: str | None = Field(default=None, pattern=r"^ALLOW_[A-Z_]{1,40}$")
+    question: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")  # which question that answers
 
 
 class Refresh(Strict):
@@ -290,7 +291,7 @@ def complete(provider: Provider, body: Complete, request: Request, account=Depen
                 "code": body.code, "code_verifier": verifier, "redirect_uri": redirect_uri()})
         except HTTPException as exc:
             if exc.status_code == 409:
-                raise HTTPException(409, "Google did not finish connecting. Try again, and leave the Gmail permissions ticked on Google's page.") from None
+                raise HTTPException(409, "Google did not finish connecting. Try again and leave the Gmail permissions ticked on Google's page. If it keeps failing, enter the Client ID and Client secret again.") from None
             raise
         return {"connected": True}
     form = {"client_id": client_id, "client_secret": client_secret, "code": body.code, "redirect_uri": redirect_uri()}

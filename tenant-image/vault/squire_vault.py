@@ -259,7 +259,7 @@ CHECKS = {
     "time": _is_time,
     "tz": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", v),
     "rules": lambda v: _strings(v, 20, 500, lambda s: s.startswith(("RRULE:", "EXRULE:", "RDATE", "EXDATE"))),
-    "emails": lambda v: _strings(v, 100, 254, lambda s: s.isascii() and s.isprintable() and re.fullmatch(r"[^@\s,<>]+@[^@\s,<>]+", s)),
+    "emails": lambda v: _strings(v, 100, 254, lambda s: s.isprintable() and re.fullmatch(r"[^@\s,<>]+@[^@\s,<>]+", s)),
     "line": lambda v: isinstance(v, str) and len(v) <= 500 and not re.search(r"[\r\n]", v),
     "id": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v),
     "page": lambda v: isinstance(v, str) and 0 < len(v) <= 1000,
@@ -522,7 +522,8 @@ class Vault:
                 field = ask["requestedSchema"]["properties"]["approval_choice"]
                 question = {"title": str(field.get("title") or "")[:500], "message": str(ask.get("message") or "")[:5000],
                             "choices": [{"id": str(key), "label": str(label)[:100]} for key, label in
-                                        zip(field["enum"], field.get("enumNames") or field["enum"])], "state": result["requestState"]}
+                                        zip(field["enum"], field.get("enumNames") or field["enum"])],
+                            "id": hashlib.sha256(result["requestState"].encode()).hexdigest()[:16], "state": result["requestState"]}
             except (KeyError, TypeError, AttributeError):
                 raise Failed("failed", "Google asked something Squire does not understand") from None
             raise Asked(question)
@@ -1101,11 +1102,13 @@ class Vault:
             self.db.execute("UPDATE approval SET state='denied' WHERE id=?", (approval_id,))
             return {"state": "denied", "outcome": None, "url": None}
         params, preview = json.loads(row["params"]), json.loads(row["preview"])
-        # Google's own question is answered only once it is on the card, with a choice Google offered.
-        question, answer = preview.get("google"), None
-        choice = body.get("choice") or ("ALLOW_ONCE" if question else None)
-        if choice:
-            if not question or not str(choice).startswith("ALLOW_") or choice not in [item["id"] for item in question["choices"]]:
+        # Google's question is only answered by a click that names it. A repeated or older click
+        # was made before the owner saw what is on the card now, so it must not count.
+        question, answer, choice = preview.get("google"), None, body.get("choice")
+        if body.get("question") != (question["id"] if question else None):
+            raise Api(409, "the approval changed")
+        if question:
+            if not str(choice).startswith("ALLOW_") or choice not in [item["id"] for item in question["choices"]]:
                 raise Api(422, "invalid choice")
             answer = {"state": question["state"], "choice": choice}
         try:  # settings may have changed since it was requested; today's settings decide

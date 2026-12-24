@@ -47,6 +47,7 @@ class Fake:
         self.hang = False  # provider writes are received, then never answered in time
         self.calls = []  # (method, path, body)
         self.scope = f"openid email {squire_vault.GMAIL_READ} {squire_vault.GMAIL_SEND}"  # what Google grants for Gmail
+        self.question_state = "STATE"  # names Google's current question
         self.ask = []  # Google's own approval choices for a send; empty = it does not ask
         self.mcp_answer = None  # (status, body) instead of a normal MCP answer
         self.sends_anyway = False  # with mcp_answer: the email went out even though the answer is an error
@@ -160,9 +161,9 @@ class Fake:
             return done(omittedContent={"omittedReasonCounts": []}, threads=[{"id": "t1", "messageCount": 1, "messages": [{"id": "m1", "subject": "Hello", "sender": "a@example.com", "internalDate": "x"}]}])
         if params["name"] == "get_thread":
             return done(id="t1", messageCount=1, messages=[{"id": "m1", "subject": "Hello", "plaintextBody": "b" * 9000, "attachments": [{"filename": "a.pdf"}]}])
-        if self.ask and params.get("requestState") != "STATE":
+        if self.ask and params.get("requestState") != self.question_state:
             field = {"title": "Allow Squire to use send_message?", "enum": self.ask, "enumNames": [name.title() for name in self.ask]}
-            return 200, {"id": 1, "result": {"resultType": "input_required", "requestState": "STATE", "inputRequests": {"approval_choice": {
+            return 200, {"id": 1, "result": {"resultType": "input_required", "requestState": self.question_state, "inputRequests": {"approval_choice": {
                 "params": {"message": "**Hi** to b@example.com", "requestedSchema": {"properties": {"approval_choice": field}}}}}}}
         self.mail.append(params["arguments"])
         return done(id="m9", threadId="t9", viewUrl="https://mail.example/m9")
@@ -258,6 +259,11 @@ class Harness:
         assert self.admin("PUT", "/v1/google-client", {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}) == (200, {"ok": True})
         assert self.exchange() == (200, {"ok": True})
         self.policies("gmail", policies)
+
+    def answer(self, approval_id, choice):
+        """Press one of Google's choices on the card as it is now."""
+        card = next(item for item in self.approvals() if item["id"] == approval_id)["preview"]
+        return self.decide(approval_id, choice=choice, question=card["google"]["id"])
 
     def exchange(self, code="one-time-code"):
         return self.admin("POST", "/v1/connections/gmail/exchange", {"code": code, "code_verifier": "verifier", "redirect_uri": "https://app.example/dashboard"})
@@ -760,16 +766,21 @@ def test_email_waits_for_approval_and_a_changed_recipient_needs_a_new_one(h):
     assert h.fake.mail == [] and not [call for call in h.fake.calls if call[1] == "/mcp/v1"]  # nothing is even tried before the owner's yes
     preview = h.approvals()[0]["preview"]
     assert preview == {"from": MAIL, "to": ["b@example.com"], "cc": [], "bcc": ["c@example.com"], "subject": "Hi", "body": "Text", "is_reply": False}
-    assert h.decide(first["approval_id"], choice="ALLOW_ONCE")[0] == 422  # Google has not asked anything yet
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question="ab" * 8)[0] == 409  # Google has not asked anything yet
     # Google has a question of its own. The owner has not seen it, so it goes on the card instead of being answered.
     assert h.decide(first["approval_id"]) == (200, {"state": "pending", "outcome": None, "url": None})
     assert h.fake.mail == [] and h.op("gmail.send", MAIL, **LETTER, bcc=["c@example.com"])["approval_id"] == first["approval_id"]
     card = next(item for item in h.approvals() if item["id"] == first["approval_id"])["preview"]
+    shown = card["google"].pop("id")
     assert card == {**preview, "google": {"title": "Allow Squire to use send_message?", "message": "**Hi** to b@example.com",
                                           "choices": [{"id": name, "label": name.title()} for name in h.fake.ask]}}
-    assert h.decide(first["approval_id"], choice="ALLOW_ONCE") == (200, {"state": "done", "outcome": "done", "url": "https://mail.example/m9"})
+    assert h.decide(first["approval_id"])[0] == 409 and h.fake.mail == []  # a double click is not an answer to what it brought up
+    h.fake.question_state = "STATE-2"  # Google drops its first question and asks another
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question=shown)[1]["state"] == "pending"
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question=shown)[0] == 409 and h.fake.mail == []
+    assert h.answer(first["approval_id"], "ALLOW_ONCE") == (200, {"state": "done", "outcome": "done", "url": "https://mail.example/m9"})
     assert h.fake.calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"] == {"approval_choice": "ALLOW_ONCE"}
-    assert h.fake.calls[-1][2]["params"]["requestState"] == "STATE"  # the very question the owner saw
+    assert h.fake.calls[-1][2]["params"]["requestState"] == "STATE-2"  # the very question the owner saw
     assert h.fake.mail == [{**LETTER, "bcc": ["c@example.com"]}]
     assert h.decide(first["approval_id"])[0] == 409 and len(h.fake.mail) == 1
     h.policies("gmail", {"gmail.send": "off"})
@@ -786,9 +797,9 @@ def test_automatic_email_that_google_questions_goes_to_the_owner(h):
     approval, = h.approvals()
     assert [item["id"] for item in approval["preview"]["google"]["choices"]] == h.fake.ask
     assert approval["preview"]["google"]["message"] == "**Hi** to b@example.com"
-    assert h.decide(asked["approval_id"], choice="ALLOW_AUDIENCE_ALWAYS")[0] == 422  # not offered
-    assert h.decide(asked["approval_id"], choice="DENY_ONCE")[0] == 422  # a refusal is decision=deny
-    assert h.decide(asked["approval_id"], choice="ALLOW_TOOL_ALWAYS")[1]["state"] == "done"
+    assert h.answer(asked["approval_id"], "ALLOW_AUDIENCE_ALWAYS")[0] == 422  # not offered
+    assert h.answer(asked["approval_id"], "DENY_ONCE")[0] == 422  # a refusal is decision=deny
+    assert h.answer(asked["approval_id"], "ALLOW_TOOL_ALWAYS")[1]["state"] == "done"
     assert h.fake.calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"] == {"approval_choice": "ALLOW_TOOL_ALWAYS"}
     assert len(h.fake.mail) == 1
     refused = h.op("gmail.send", MAIL, **{**LETTER, "subject": "Second"})

@@ -540,7 +540,7 @@ def test_gmail_uses_the_customers_own_google_app_and_only_the_vault_sees_tokens(
 def test_the_owners_answer_to_google_reaches_the_vault(conn):
     owner(conn)
     decided = respx.post(vault() + "/v1/approvals/approval-1").mock(return_value=httpx.Response(200, json={"state": "done"}))
-    for body, status in (({"decision": "approve", "choice": "DENY_ONCE"}, 422), ({"decision": "approve", "choice": "ALLOW_TOOL_ALWAYS"}, 200), ({"decision": "approve"}, 200)):
+    for body, status in (({"decision": "approve", "choice": "DENY_ONCE"}, 422), ({"decision": "approve", "choice": "ALLOW_TOOL_ALWAYS", "question": "ab" * 8}, 200), ({"decision": "approve"}, 200)):
         assert conn.post("/v1/connections/approvals/approval-1", json=body).status_code == status
         if status == 200:
             assert json.loads(decided.calls.last.request.content) == body
