@@ -377,6 +377,7 @@ function previewRows(approval) {
   delete preview.google; // shown by approvalCard
   if (approval.provider === 'gmail') {
     take('from', 'From'); take('to', 'To'); take('cc', 'Cc'); take('bcc', 'Bcc'); take('subject', 'Subject'); take('body', 'Message');
+    take('already_sent', 'Careful', () => 'This exact email was already sent, or may have been, in the last hour. Approving sends it again.');
     take('is_reply', 'Conversation', reply => reply ? 'Added to an existing conversation' : 'Starts a new conversation');
   } else if (approval.provider === 'google_calendar') {
     take('calendar', 'Calendar'); take('title', 'Title'); take('start', 'Starts'); take('end', 'Ends'); take('time_zone', 'Time zone'); take('recurrence', 'Repeats'); take('location', 'Location'); take('description', 'Description'); take('guests', 'Guests');
@@ -397,15 +398,21 @@ function approvalCard(approval) {
   for (const [term, value] of previewRows(approval)) details.append(el('dt', term), el('dd', value));
   // Google can ask a question of its own. Its answers, including "always" ones, are the owner's to pick.
   const google = approval.preview?.google, choices = (google?.choices || []).filter(choice => String(choice.id).startsWith('ALLOW_'));
-  if (google) details.append(el('dt', 'Google asks'), el('dd', [google.title, google.message].filter(Boolean).join('\n\n')));
+  if (google) {
+    const asks = el('dd');
+    // Google writes **bold** in its message; everything else is shown as it is.
+    String(google.message || '').split(/\*\*(.+?)\*\*/).forEach((part, index) => asks.append(index % 2 ? el('strong', part) : part));
+    if (google.title) asks.append('\n\n' + google.title);
+    details.append(el('dt', 'Google asks'), asks);
+  }
   card.append(details, el('p', `Expires ${when(approval.expires_at)}.`, 'hint'));
   if (choices.length > 1) card.append(el('p', 'Google remembers an “always” answer for up to 90 days, and it covers more than this one request.', 'hint'));
-  const outcomes = {done: 'Done.', denied: 'Declined. Nothing was changed.', failed: 'Approved, but the action failed.', stale: 'Not done: it changed after this preview was made. Ask your Squire to try again.', unknown: 'Approved, but the outcome could not be confirmed. Check before asking again.'};
+  const outcomes = {done: 'Done.', pending: 'Nothing has been done yet. Google also wants your answer: see “Google asks” below.', denied: 'Declined. Nothing was changed.', failed: 'Approved, but the action failed.', stale: 'Not done: it changed after this preview was made. Ask your Squire to try again.', unknown: 'Approved, but the outcome could not be confirmed. Check before asking again.'};
   const answers = choices.length ? choices.map(({id, label}, index) => ['approve', label, index ? 'secondary' : '', id]) : [['approve', 'Approve', '']];
   for (const [decision, label, className, choice] of [...answers, ['deny', 'Decline', 'secondary']]) card.append(liveButton(label, className, async () => {
     try {
       const result = await api('/connections/approvals/' + encodeURIComponent(approval.id), {decision, ...(choice && {choice})});
-      notice(outcomes[result.state] || 'Recorded.', ['failed', 'stale', 'unknown'].includes(result.state));
+      notice(outcomes[result.state] || 'Recorded.', ['pending', 'failed', 'stale', 'unknown'].includes(result.state));
     } finally { await loadConnections('approvals').catch(() => {}); }
   }));
   return card;

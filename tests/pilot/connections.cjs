@@ -55,7 +55,8 @@ module.exports = async function connectionsChecks(page, web, note) {
       return route.fulfill({json: {connected: true}});
     }
     if (path === '/gmail/settings') { vault.connections[0].policies = body.policies; vault.connections[0].resources[0].selected = body.resources.length > 0; return route.fulfill({json: {ok: true}}); }
-    if (path.startsWith('/approvals/mail-')) { vault.approvals = []; return route.fulfill({json: {state: 'done', outcome: 'done', url: null}}); }
+    if (path === '/approvals/mail-1') { vault.approvals[0].preview.google = vault.approvals[1].preview.google; return route.fulfill({json: {state: 'pending', outcome: null, url: null}}); }
+    if (path === '/approvals/mail-2') { vault.approvals = []; return route.fulfill({json: {state: 'done', outcome: 'done', url: null}}); }
     if (path === '/google_calendar/disconnect') { vault.connections = []; return route.fulfill({json: {disconnected: true, provider_revoked: true}}); }
     return route.fulfill({status: 404, json: {detail: 'unexpected connections request ' + path}});
   });
@@ -247,15 +248,20 @@ module.exports = async function connectionsChecks(page, web, note) {
   const email = {provider: 'gmail', action: 'gmail.send', resource: 'owner@fixture.invalid', state: 'pending', created_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 1800};
   const letter = {from: 'owner@fixture.invalid', to: ['b@fixture.invalid'], cc: [], bcc: ['hidden@fixture.invalid'], subject: 'Hello <img src=x>', body: 'Line one\nLine two', is_reply: false};
   const question = {title: 'Allow Squire to use send_message?', message: '**To** b@fixture.invalid', choices: [{id: 'ALLOW_ONCE', label: 'Allow once'}, {id: 'ALLOW_TOOL_ALWAYS', label: 'Always allow'}, {id: 'DENY_ONCE', label: 'Deny'}]};
-  vault.approvals = [{...email, id: 'mail-1', preview: letter}, {...email, id: 'mail-2', preview: {...letter, google: question}}];
+  vault.approvals = [{...email, id: 'mail-1', preview: letter}, {...email, id: 'mail-2', preview: {...letter, already_sent: true, google: question}}];
   await page.evaluate(() => refresh());
   const mails = page.locator('#action-approval-list .approval');
   await mails.nth(1).waitFor();
   for (const text of ['Gmail: Send email', 'b@fixture.invalid', 'hidden@fixture.invalid', 'Hello <img src=x>', 'Line one\nLine two', 'Starts a new conversation'])
     assert.ok((await mails.first().textContent()).includes(text), 'email preview shows ' + text);
   assert.deepEqual(await mails.first().getByRole('button').allTextContents(), ['Approve', 'Decline']);
-  assert.ok((await mails.nth(1).textContent()).includes('Allow Squire to use send_message?'));
+  assert.match(await mails.nth(1).textContent(), /Careful.*may have been.*Google asksTo b@fixture\.invalid\s+Allow Squire to use send_message\?/s);
   assert.deepEqual(await mails.nth(1).getByRole('button').allTextContents(), ['Allow once', 'Always allow', 'Decline']);
+  // Approving can bring a question from Google; the card stays, now with Google's own answers.
+  await mails.first().getByRole('button', {name: 'Approve'}).click();
+  await page.locator('#notice', {hasText: 'Google also wants your answer'}).waitFor();
+  await mails.first().getByRole('button', {name: 'Allow once'}).waitFor();
+  assert.deepEqual(sent('/approvals/mail-1').map(call => call.body), [{decision: 'approve'}]);
   await mails.nth(1).getByRole('button', {name: 'Always allow'}).click();
   await page.locator('#notice', {hasText: 'Done.'}).waitFor();
   assert.deepEqual(sent('/approvals/mail-2').map(call => call.body), [{decision: 'approve', choice: 'ALLOW_TOOL_ALWAYS'}]);
