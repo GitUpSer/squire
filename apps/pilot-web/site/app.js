@@ -530,6 +530,18 @@ async function refresh() {
 }
 action('login-form', async () => { const result = await api('/auth/start', {email: $('email').value, invitation, ...(claim ? {claim} : {})}); emailChallenge = result.challenge_id; $('email-code').value = ''; $('code-form').hidden = false; notice(result.status); $('email-code').focus(); });
 action('code-form', async () => { const result = await api('/auth/verify', {challenge_id: emailChallenge, code: $('email-code').value, ...(claim ? {claim} : {})}); csrf = result.csrf_token; await refresh(); });
+action('google-button', async () => {
+  const { authorize_url } = await api('/auth/google/start', {});
+  if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. You were not signed in.');
+  sessionStorage.setItem('squire-oauth-provider', 'signin');
+  location.assign(authorize_url);
+});
+// Back from Google after "Continue with Google". Runs before the first refresh, which then finds the new session.
+async function finishGoogleSignIn() {
+  const back = oauthReturn; oauthReturn = null;
+  if (back.declined || !back.code || !back.state) throw new Error('Google did not confirm the sign-in.');
+  await api('/auth/google/complete', {code: back.code, state: back.state, invitation, claim});
+}
 action('claim-button', async () => {
   await api('/account/claim', {invitation: claim});
   claim = '';
@@ -549,4 +561,10 @@ action('extension-button', async () => { await api('/trial/extension', {}); noti
 action('pause-button', async () => { await api('/account/state', {state: 'paused'}); await refresh(); });
 action('delete-button', async () => { if (!confirm('Delete your Squire account and its agent storage? This cannot be undone.')) return; await api('/account/state', {state: 'deleted'}); signedOut(); notice('Your account is disabled and deletion is queued.'); });
 action('logout-button', async () => { await api('/auth/logout', {}); signedOut(); $('email').focus(); });
-refresh(); setInterval(() => { if (account && !document.hidden) refresh(); }, 10000);
+(async () => {
+  let failure;
+  if (oauthReturn?.provider === 'signin') try { await finishGoogleSignIn(); } catch (error) { failure = error; }
+  await refresh();
+  if (failure) notice(failure.message, true);
+})();
+setInterval(() => { if (account && !document.hidden) refresh(); }, 10000);
