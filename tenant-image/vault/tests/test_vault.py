@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,8 +23,9 @@ sys.path.insert(0, str(ROOT / "vault"))
 import squire_vault  # noqa: E402
 
 ACCESS, REFRESH, ACCESS2, CONTROL = "AT-SECRET-ONE", "RT-SECRET-ONE", "AT-SECRET-TWO", "c" * 40
-SECRETS = (ACCESS, REFRESH, ACCESS2, CONTROL)
-CAL, REPO = "primary@example.com", "acme/app"
+CLIENT_ID, CLIENT_SECRET = "123-abc.apps.googleusercontent.com", "GOCSPX-CLIENT-SECRET"
+SECRETS = (ACCESS, REFRESH, ACCESS2, CONTROL, CLIENT_SECRET)
+CAL, REPO, MAIL = "primary@example.com", "acme/app", "owner@example.com"
 MINT = "ab" * 32  # what control-api derives for this runtime; only the vault may hold it
 EVENT = {"summary": "Lunch", "start": "2026-12-18T12:00:00Z", "end": "2026-12-18T13:00:00Z"}
 
@@ -44,6 +46,12 @@ class Fake:
         self.gone = False  # the repository itself answers 404
         self.hang = False  # provider writes are received, then never answered in time
         self.calls = []  # (method, path, body)
+        self.scope = f"openid email {squire_vault.GMAIL_READ} {squire_vault.GMAIL_SEND}"  # what Google grants for Gmail
+        self.question_state = "STATE"  # names Google's current question
+        self.ask = []  # Google's own approval choices for a send; empty = it does not ask
+        self.mcp_answer = None  # (status, body) instead of a normal MCP answer
+        self.sends_anyway = False  # with mcp_answer: the email went out even though the answer is an error
+        self.headers = {}  # of the last request
         self.issues = {
             5: {"number": 5, "title": "Old title", "body": "text", "state": "open", "labels": [{"name": "bug"}],
                 "assignees": [], "html_url": "https://github.example/acme/app/issues/5"},
@@ -58,7 +66,9 @@ class Fake:
 
             def answer(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                body = json.loads(raw) if raw else None
+                form = self.headers.get("Content-Type") == "application/x-www-form-urlencoded"
+                body = dict(urllib.parse.parse_qsl(raw.decode())) if form else json.loads(raw) if raw else None
+                fake.headers = dict(self.headers)
                 fake.calls.append((self.command, self.path, body))
                 status, out = fake.respond(self.command, self.path, body, self.headers.get("Authorization", ""))
                 if fake.hang and self.command in ("POST", "PATCH") and "/oauth/" not in self.path:
@@ -74,6 +84,7 @@ class Fake:
 
             do_GET = do_POST = do_PATCH = answer
 
+        self.mail = []  # arguments of every email actually sent
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -95,10 +106,24 @@ class Fake:
             self.minted.append(f"SCOPED-TOKEN-{len(self.minted) + 1}")
             self.scoped.add(self.minted[-1])
             return 200, {"token": self.minted[-1]}
+        if path == "/google-token":
+            if (body["client_id"], body["client_secret"]) != (CLIENT_ID, CLIENT_SECRET):
+                return 401, {"error": "invalid_client"}
+            if body["grant_type"] == "refresh_token":
+                if self.refresh_status != 200 or body["refresh_token"] != REFRESH:
+                    return self.refresh_status, {"error": "invalid_grant"}
+                self.valid = {ACCESS2}
+                return 200, {"access_token": ACCESS2, "expires_in": 3600}
+            if (body["code"], body["code_verifier"]) != ("one-time-code", "verifier"):
+                return 400, {"error": "invalid_grant"}
+            claims = base64.urlsafe_b64encode(json.dumps({"email": MAIL}).encode()).decode().rstrip("=")
+            return 200, {"access_token": ACCESS, "refresh_token": REFRESH, "expires_in": 3600, "scope": self.scope, "id_token": f"h.{claims}.s"}
         if self.probe_status and auth.removeprefix("Bearer ") in self.scoped:
             return self.probe_status, {}
         if auth.removeprefix("Bearer ") not in self.valid | self.scoped:
             return 401, {"message": "Bad credentials " + auth}
+        if path == "/mcp/v1":
+            return self.mcp(body["params"])
         if path == "/calendar/v3/users/me/calendarList":
             return 200, {"items": [{"id": CAL, "summary": "Personal", "accessRole": "owner"},
                                    {"id": "team@example.com", "summary": "Team", "accessRole": "reader"}]}
@@ -126,6 +151,23 @@ class Fake:
             return 200, issue
         return 404, {}
 
+    def mcp(self, params):
+        if self.mcp_answer:
+            if self.sends_anyway:
+                self.mail.append(params["arguments"])
+            return self.mcp_answer
+        done = lambda **found: (200, {"id": 1, "result": {"resultType": "complete", "structuredContent": found}})  # noqa: E731
+        if params["name"] == "search_threads":
+            return done(omittedContent={"omittedReasonCounts": []}, threads=[{"id": "t1", "messageCount": 1, "messages": [{"id": "m1", "subject": "Hello", "sender": "a@example.com", "internalDate": "x"}]}])
+        if params["name"] == "get_thread":
+            return done(id="t1", messageCount=1, messages=[{"id": "m1", "subject": "Hello", "plaintextBody": "b" * 9000, "attachments": [{"filename": "a.pdf"}]}])
+        if self.ask and params.get("requestState") != self.question_state:
+            field = {"title": "Allow Squire to use send_message?", "enum": self.ask, "enumNames": [name.title() for name in self.ask]}
+            return 200, {"id": 1, "result": {"resultType": "input_required", "requestState": self.question_state, "inputRequests": {"approval_choice": {
+                "params": {"message": "**Hi** to b@example.com", "requestedSchema": {"properties": {"approval_choice": field}}}}}}}
+        self.mail.append(params["arguments"])
+        return done(id="m9", threadId="t9", viewUrl="https://mail.example/m9")
+
     def sent(self, method):
         return [call for call in self.calls if call[0] == method and "/oauth/" not in call[1]]
 
@@ -141,7 +183,8 @@ class Harness:
         self.dir.mkdir(mode=0o700)
         self.env = {"SQUIRE_RUNTIME_KIND": "dm", "SQUIRE_RUNTIME_ID": "runtime-a", "SQUIRE_VAULT_PUBKEY": base64.b64encode(public).decode(),
                     "SQUIRE_DEK": base64.b64encode(b"k" * 32).decode(), "CONTROL_API_URL": self.fake.url, "SQUIRE_CONTROL_TOKEN": CONTROL,
-                    "SQUIRE_VAULT_GOOGLE_API": self.fake.url, "SQUIRE_VAULT_GITHUB_API": self.fake.url}
+                    "SQUIRE_VAULT_GOOGLE_API": self.fake.url, "SQUIRE_VAULT_GITHUB_API": self.fake.url,
+                    "SQUIRE_VAULT_GMAIL_API": self.fake.url, "SQUIRE_VAULT_GOOGLE_TOKEN_URL": self.fake.url + "/google-token"}
         monkeypatch.chdir(tmp_path)  # restored at teardown; the vault chdirs into its state dir
         squire_vault.open_state_dir(str(self.dir))
         self.vault = squire_vault.Vault(self.env)
@@ -192,7 +235,7 @@ class Harness:
         return answer
 
     def policies(self, provider, policies, resources=None):
-        resource = CAL if provider == "google_calendar" else REPO
+        resource = {"google_calendar": CAL, "github": REPO, "gmail": MAIL}[provider]
         body = {"resources": [resource] if resources is None else resources, "policies": {action: {resource: mode} for action, mode in policies.items()}}
         if provider == "github" and getattr(self, "mint", True):
             body["mint_key"] = MINT  # control-api adds it to every GitHub save
@@ -209,8 +252,24 @@ class Harness:
     def state(self):
         return self.admin("GET", "/v1/state")[1]
 
-    def decide(self, approval_id, decision="approve"):
-        return self.admin("POST", f"/v1/approvals/{approval_id}", {"decision": decision})
+    def decide(self, approval_id, decision="approve", **choice):
+        return self.admin("POST", f"/v1/approvals/{approval_id}", {"decision": decision, **choice})
+
+    def connect_gmail(self, policies):
+        assert self.admin("PUT", "/v1/google-client", {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}) == (200, {"ok": True})
+        assert self.exchange() == (200, {"ok": True})
+        self.policies("gmail", policies)
+
+    def answer(self, approval_id, choice):
+        """Press one of Google's choices on the card as it is now."""
+        card = next(item for item in self.approvals() if item["id"] == approval_id)["preview"]
+        return self.decide(approval_id, choice=choice, question=card["google"]["id"])
+
+    def exchange(self, code="one-time-code"):
+        return self.admin("POST", "/v1/connections/gmail/exchange", {"code": code, "code_verifier": "verifier", "redirect_uri": "https://app.example/dashboard"})
+
+    def approvals(self):
+        return self.state()["approvals"]
 
 
 @pytest.fixture
@@ -428,7 +487,7 @@ def test_disconnect_cancels_and_returns_the_token_to_revoke(h):
     assert h.admin("POST", "/v1/connections/github/disconnect", keep=False) == (200, {"ok": True, "revoke_token": ACCESS, "revoke_tokens": []})
     assert h.admin("POST", "/v1/connections/github/disconnect") == (200, {"ok": True, "revoke_token": None, "revoke_tokens": []})
     assert h.decide(pending)[0] == 409 and h.fake.sent("POST") == []
-    assert h.state() == {"connections": [], "approvals": [], "activity": []}
+    assert h.state() == {"connections": [], "approvals": [], "activity": [], "google_client": False}
     assert h.op("calendar.create_event", CAL, **EVENT) == {"status": "denied", "reason": "not_connected"}
     assert h.admin("POST", "/v1/connections/google_calendar/settings", {"resources": [], "policies": {}})[0] == 404
     assert h.admin("PUT", "/v1/connections/dropbox", {})[0] == 404
@@ -652,3 +711,189 @@ def test_code_token_refusals_from_control_api_and_github(h):
     h.fake.scoped.clear()
     h.fake.gone = True
     assert h.git_token() == {"status": "denied", "reason": "access_removed"} and len(h.minted()) == 3
+
+
+LETTER = {"to": ["b@example.com"], "subject": "Hi", "body": "Text"}
+
+
+def test_gmail_signs_in_with_the_customers_own_app_and_reads(h):
+    assert h.exchange()[0] == 409  # no Google app yet
+    for bad in ({}, {"client_id": "x", "client_secret": CLIENT_SECRET}, {"client_id": CLIENT_ID, "client_secret": "has space in it"}):
+        assert h.admin("PUT", "/v1/google-client", bad)[0] == 422
+    assert h.admin("GET", "/v1/google-client")[1] == {"client_id": None}
+    h.connect_gmail({"gmail.read": "auto"})
+    assert h.admin("GET", "/v1/google-client")[1] == {"client_id": CLIENT_ID}
+    assert h.exchange("wrong-code")[0] == 409
+    state = h.state()
+    connection, = state["connections"]
+    assert state["google_client"] is True and connection["identity"] == MAIL and connection["status"] == "connected"
+    assert connection["resources"] == [{"id": MAIL, "name": MAIL, "selected": True, "status": "ok"}]
+    # Gmail tokens come only from Google, never handed in; and the agent cannot reach any of this.
+    assert h.admin("PUT", "/v1/connections/gmail", {"identity": "x", "scopes": [], "access_token": "x"})[0] == 404
+    assert h.agent("GET", "/v1/google-client")[0] == h.agent("PUT", "/v1/google-client", {})[0] == 404
+
+    found = h.op("gmail.read", MAIL, kind="search", q="from:a@example.com")["result"]
+    assert found["omitted"] == {"omittedReasonCounts": []}
+    assert found["threads"][0]["messages"] == [{"id": "m1", "sender": "a@example.com", "subject": "Hello"}]
+    headers = {key.lower(): value for key, value in h.fake.headers.items()}
+    assert headers["mcp-method"] == "tools/call" and headers["mcp-name"] == "search_threads"  # Google refuses calls without them
+    message, = h.op("gmail.read", MAIL, kind="thread", thread_id="t1")["result"]["messages"]
+    assert len(message["body"]) == 8000 and message["attachments"] == ["a.pdf"]
+    assert h.op("gmail.read", MAIL, kind="thread")["status"] == "denied"
+    assert h.op("gmail.send", MAIL, **LETTER) == {"status": "denied", "reason": "turned_off"}
+    assert h.op("gmail.read", "someone@example.com", kind="search")["reason"] == "resource_not_selected"
+    h.fake.mcp_answer = 200, {"id": 1, "result": {"resultType": "input_required"}}
+    assert h.op("gmail.read", MAIL, kind="search")["status"] == "failed"
+
+
+def test_send_only_gmail_cannot_read(h):
+    h.fake.scope = f"openid email {squire_vault.GMAIL_SEND}"
+    h.connect_gmail({"gmail.read": "auto", "gmail.send": "auto"})
+    assert h.op("gmail.read", MAIL, kind="search") == {"status": "denied", "reason": "missing_scope"}
+    assert h.op("gmail.send", MAIL, **LETTER)["status"] == "done"
+    h.fake.scope = "openid email"  # the customer unticked everything at Google
+    assert h.exchange()[0] == 409
+
+
+def test_email_waits_for_approval_and_a_changed_recipient_needs_a_new_one(h):
+    h.connect_gmail({"gmail.send": "ask"})
+    h.fake.ask = ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]
+    for bad in ({"to": []}, {"to": ["not an address"]}, {"to": ["b\u202e@example.com"]}, {"subject": "a\nBcc: x@example.com"}, {"attachments": ["x"]}):
+        assert h.op("gmail.send", MAIL, **{**LETTER, **bad})["status"] == "denied"
+    first = h.op("gmail.send", MAIL, **LETTER, bcc=["c@example.com"])
+    other = h.op("gmail.send", MAIL, **{**LETTER, "to": ["z@example.com"]})
+    assert first["status"] == other["status"] == "approval_required" and first["approval_id"] != other["approval_id"]
+    assert h.fake.mail == [] and not [call for call in h.fake.calls if call[1] == "/mcp/v1"]  # nothing is even tried before the owner's yes
+    preview = h.approvals()[0]["preview"]
+    assert preview == {"from": MAIL, "to": ["b@example.com"], "cc": [], "bcc": ["c@example.com"], "subject": "Hi", "body": "Text", "is_reply": False}
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question="ab" * 8)[0] == 409  # Google has not asked anything yet
+    # Google has a question of its own. The owner has not seen it, so it goes on the card instead of being answered.
+    assert h.decide(first["approval_id"]) == (200, {"state": "pending", "outcome": None, "url": None})
+    assert h.fake.mail == [] and h.op("gmail.send", MAIL, **LETTER, bcc=["c@example.com"])["approval_id"] == first["approval_id"]
+    card = next(item for item in h.approvals() if item["id"] == first["approval_id"])["preview"]
+    shown = card["google"].pop("id")
+    assert card == {**preview, "google": {"title": "Allow Squire to use send_message?", "message": "**Hi** to b@example.com",
+                                          "choices": [{"id": name, "label": name.title()} for name in h.fake.ask]}}
+    assert h.decide(first["approval_id"])[0] == 409 and h.fake.mail == []  # a double click is not an answer to what it brought up
+    h.fake.question_state = "STATE-2"  # Google drops its first question and asks another
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question=shown)[1]["state"] == "pending"
+    assert h.decide(first["approval_id"], choice="ALLOW_ONCE", question=shown)[0] == 409 and h.fake.mail == []
+    assert h.answer(first["approval_id"], "ALLOW_ONCE") == (200, {"state": "done", "outcome": "done", "url": "https://mail.example/m9"})
+    assert h.fake.calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"] == {"approval_choice": "ALLOW_ONCE"}
+    assert h.fake.calls[-1][2]["params"]["requestState"] == "STATE-2"  # the very question the owner saw
+    assert h.fake.mail == [{**LETTER, "bcc": ["c@example.com"]}]
+    assert h.decide(first["approval_id"])[0] == 409 and len(h.fake.mail) == 1
+    h.policies("gmail", {"gmail.send": "off"})
+    assert h.decide(other["approval_id"])[0] == 409 and len(h.fake.mail) == 1
+
+
+def test_automatic_email_that_google_questions_goes_to_the_owner(h):
+    h.connect_gmail({"gmail.send": "auto"})
+    h.fake.ask = ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]
+    asked = h.op("gmail.send", MAIL, **LETTER)
+    assert asked["status"] == "approval_required" and h.fake.mail == []
+    tries = len(h.fake.calls)
+    assert h.op("gmail.send", MAIL, **LETTER)["approval_id"] == asked["approval_id"] and len(h.fake.calls) == tries
+    approval, = h.approvals()
+    assert [item["id"] for item in approval["preview"]["google"]["choices"]] == h.fake.ask
+    assert approval["preview"]["google"]["message"] == "**Hi** to b@example.com"
+    assert h.answer(asked["approval_id"], "ALLOW_AUDIENCE_ALWAYS")[0] == 422  # not offered
+    assert h.answer(asked["approval_id"], "DENY_ONCE")[0] == 422  # a refusal is decision=deny
+    assert h.answer(asked["approval_id"], "ALLOW_TOOL_ALWAYS")[1]["state"] == "done"
+    assert h.fake.calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"] == {"approval_choice": "ALLOW_TOOL_ALWAYS"}
+    assert len(h.fake.mail) == 1
+    refused = h.op("gmail.send", MAIL, **{**LETTER, "subject": "Second"})
+    assert h.decide(refused["approval_id"], "deny")[1]["state"] == "denied" and len(h.fake.mail) == 1
+
+
+def test_an_identical_automatic_email_is_sent_once(h):
+    h.connect_gmail({"gmail.send": "auto"})
+    assert h.op("gmail.send", MAIL, **LETTER) == {"status": "done", "result": {"id": "m9", "thread_id": "t9", "url": "https://mail.example/m9"}}
+    assert h.op("gmail.send", MAIL, **LETTER)["reason"].startswith("already_sent")
+    assert h.op("gmail.send", MAIL, **{**LETTER, "subject": "Other"})["status"] == "done"
+    h.clock[0] += squire_vault.RESEND_WINDOW + 1
+    assert h.op("gmail.send", MAIL, **LETTER)["status"] == "done" and len(h.fake.mail) == 3
+    assert h.op("gmail.send", MAIL, **LETTER, cc=[], bcc=[])["reason"].startswith("already_sent")
+    # Refused outright: nothing went out, so trying again is allowed.
+    letter = {**LETTER, "subject": "Third"}
+    refused = {"isError": True, "content": [{"text": "no " + LETTER["body"]}], "_meta": {"google.com/error": {"code": 400}}}
+    for answer in ((429, {}), (200, {"id": 1, "result": refused}), (200, {"id": 1, "error": {"code": -32602}})):
+        h.fake.mcp_answer = answer
+        assert h.op("gmail.send", MAIL, **letter) == {"status": "failed", "result": {"error": "Google refused this request"}}
+    # No clear answer: it may have gone out, so it is never repeated automatically.
+    for answer in ((503, {}), (200, []), (200, {"id": 1, "error": {"code": -32603}}), (200, {"id": 1, "result": {"isError": True}}),
+                   (200, {"id": 1, "result": {"isError": True, "_meta": {"google.com/error": {"code": 500}}}})):
+        letter = {**letter, "subject": letter["subject"] + "+"}
+        h.fake.mcp_answer = answer
+        assert h.op("gmail.send", MAIL, **letter)["status"] == "unknown"
+        h.fake.mcp_answer = None
+        assert h.op("gmail.send", MAIL, **letter)["reason"].startswith("already_sent")
+    assert len(h.fake.mail) == 3
+
+
+def test_changing_settings_never_sends_an_email_twice(h):
+    h.connect_gmail({"gmail.send": "ask"})
+    waiting = h.op("gmail.send", MAIL, **LETTER)["approval_id"]
+    h.policies("gmail", {"gmail.send": "auto"})
+    assert h.op("gmail.send", MAIL, **LETTER)["status"] == "done"
+    assert h.decide(waiting)[0] == 409 and h.approvals() == [] and len(h.fake.mail) == 1  # the old card went with it
+
+    # An email that may have gone out stays "may have been sent", even if a later try is clearly refused.
+    letter = {**LETTER, "subject": "Second"}
+    h.fake.mcp_answer, h.fake.sends_anyway = (503, {}), True
+    assert h.op("gmail.send", MAIL, **letter)["status"] == "unknown"
+    h.policies("gmail", {"gmail.send": "ask"})
+    card = h.op("gmail.send", MAIL, **letter)["approval_id"]
+    assert h.approvals()[0]["preview"]["already_sent"] is True  # the owner is warned before approving
+    h.fake.mcp_answer, h.fake.sends_anyway = (429, {}), False
+    assert h.decide(card)[1]["state"] == "failed"
+    h.fake.mcp_answer = None
+    h.policies("gmail", {"gmail.send": "auto"})
+    assert h.op("gmail.send", MAIL, **letter)["reason"].startswith("already_sent") and len(h.fake.mail) == 2
+
+
+def test_switching_to_automatic_does_not_create_an_event_twice(h):
+    h.connect("google_calendar", {"calendar.create_event": "ask"})
+    waiting = h.op("calendar.create_event", CAL, **EVENT)["approval_id"]
+    h.policies("google_calendar", {"calendar.create_event": "auto"})
+    assert h.op("calendar.create_event", CAL, **EVENT)["status"] == "done"
+    assert h.decide(waiting)[0] == 409 and len(h.fake.sent("POST")) == 1
+
+
+def test_gmail_refreshes_with_the_customers_app_and_notices_a_dead_grant(h):
+    h.connect_gmail({"gmail.read": "auto"})
+    h.fake.valid = set()
+    assert h.op("gmail.read", MAIL, kind="search")["status"] == "done"
+    assert not [call for call in h.fake.calls if call[1].startswith("/v1/runtime/")]  # control-api is not involved
+    h.fake.valid, h.fake.refresh_status = set(), 503
+    assert h.op("gmail.read", MAIL, kind="search")["status"] == "failed"  # an outage is not a dead grant
+    h.fake.refresh_status = 400
+    assert h.op("gmail.read", MAIL, kind="search") == {"status": "denied", "reason": "reconnect_required"}
+    h.fake.valid, h.fake.refresh_status = {ACCESS}, 200
+    assert h.exchange()[0] == 200 and h.op("gmail.read", MAIL, kind="search")["status"] == "done"  # choices survive a reconnect
+    # Another Google app means the old sign-in no longer works.
+    h.admin("PUT", "/v1/google-client", {"client_id": "9-z.apps.googleusercontent.com", "client_secret": "GOCSPX-ANOTHER"})
+    assert h.state()["connections"][0]["status"] == "reconnect_required"
+    assert h.admin("POST", "/v1/connections/gmail/disconnect", keep=False) == (200, {"ok": True, "revoke_token": REFRESH})
+
+
+def test_google_may_answer_as_an_event_stream(monkeypatch):
+    class Answer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            data = b'data: {"method": "notifications/progress"}\n\nevent: message\ndata: {"id": 1,\ndata: "result": {}}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert squire_vault.fetch("POST", f"http://127.0.0.1:{server.server_address[1]}/", {}, {})[:2] == (200, {"id": 1, "result": {}})
+    finally:
+        server.shutdown()
+        server.server_close()
