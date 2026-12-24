@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 module.exports = async function connectionsChecks(page, web, note) {
   const calls = [];
   const vault = {available: true, connections: [], approvals: [], activity: [],
-    providers: {google_calendar: {configured: true}, github: {configured: true, install_url: 'https://github.com/apps/squire-fixture/installations/new'}}};
+    providers: {google_calendar: {configured: true}, gmail: {configured: true, redirect_uri: web + '/dashboard'}, github: {configured: true, install_url: 'https://github.com/apps/squire-fixture/installations/new'}}};
   const calendar = () => ({provider: 'google_calendar', identity: 'owner@fixture.invalid', status: 'connected', scopes: [], version: 1, policies: {},
     resources: [{id: 'primary', name: 'Personal', selected: false, status: 'ok'}, {id: 'old', name: 'Old team', selected: false, status: 'access_removed'}]});
   const github = () => ({provider: 'github', identity: 'octo-owner', status: 'connected', scopes: [], version: 1, policies: {},
@@ -46,6 +46,16 @@ module.exports = async function connectionsChecks(page, web, note) {
       for (const resource of connection.resources) resource.selected = body.resources.includes(resource.id);
       return route.fulfill({json: {ok: true}});
     }
+    // Gmail: one mailbox, connected through the customer's own Google app.
+    if (path === '/gmail/client') return route.fulfill({json: {saved: true}});
+    if (path === '/gmail/start') return route.fulfill({json: {authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture-state'}});
+    if (path === '/gmail/complete') {
+      vault.connections = [{provider: 'gmail', identity: 'owner@fixture.invalid', status: 'connected', scopes: ['https://www.googleapis.com/auth/gmail.send'], version: 1, policies: {},
+        resources: [{id: 'owner@fixture.invalid', name: 'owner@fixture.invalid', selected: false, status: 'ok'}]}];
+      return route.fulfill({json: {connected: true}});
+    }
+    if (path === '/gmail/settings') { vault.connections[0].policies = body.policies; vault.connections[0].resources[0].selected = body.resources.length > 0; return route.fulfill({json: {ok: true}}); }
+    if (path.startsWith('/approvals/mail-')) { vault.approvals = []; return route.fulfill({json: {state: 'done', outcome: 'done', url: null}}); }
     if (path === '/google_calendar/disconnect') { vault.connections = []; return route.fulfill({json: {disconnected: true, provider_revoked: true}}); }
     return route.fulfill({status: 404, json: {detail: 'unexpected connections request ' + path}});
   });
@@ -200,6 +210,56 @@ module.exports = async function connectionsChecks(page, web, note) {
   assert.equal(await page.locator('fieldset', {hasText: 'octo-org/api'}).getByLabel('Edit and merge code').inputValue(), 'off', 'a missing choice shows as Off');
   assert.notEqual(await page.title(), 'xss');
   note('GitHub code access is on or off, starts on for a first connection, and pending permissions are announced');
+
+  // Gmail: the customer brings their own Google app, so there is a short setup before the sign-in.
+  const gmailCard = page.locator('[data-provider="gmail"]');
+  await gmailCard.getByText('Not available yet.').waitFor(); // an agent that is not updated yet
+  vault.google_client = false;
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  await gmailCard.locator('summary', {hasText: 'Connect Gmail'}).click();
+  assert.match(await gmailCard.getByRole('link', {name: 'open Google’s setup page'}).getAttribute('href'), /^https:\/\/console\.cloud\.google\.com\/auth\/overview\/personal\?.*isAgent=true$/);
+  await gmailCard.getByText(web + '/dashboard').waitFor();
+  await gmailCard.getByLabel('Client ID').fill('1-a.apps.googleusercontent.com');
+  // A background refresh must not wipe half-typed codes.
+  vault.google_client = true;
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  assert.equal(await gmailCard.getByLabel('Client ID').inputValue(), '1-a.apps.googleusercontent.com');
+  assert.equal(await gmailCard.getByLabel('Client secret').getAttribute('type'), 'password');
+  await gmailCard.getByLabel('Client secret').fill('GOCSPX-fixture');
+  for (const label of ['Read and search my email', 'Send email as me']) await gmailCard.getByLabel(label).uncheck();
+  await gmailCard.getByRole('button', {name: 'Continue to Google'}).click();
+  await page.getByText('Tick at least one thing').waitFor();
+  assert.equal(sent('/gmail/client').length, 0);
+  await gmailCard.getByLabel('Send email as me').check();
+  await gmailCard.getByRole('button', {name: 'Continue to Google'}).click();
+  await gmailCard.getByText('Connected as owner@fixture.invalid.').waitFor();
+  await page.locator('#notice', {hasText: 'asks you before it sends any email'}).waitFor();
+  assert.deepEqual(sent('/gmail/client').map(call => call.body), [{client_id: '1-a.apps.googleusercontent.com', client_secret: 'GOCSPX-fixture'}]);
+  assert.deepEqual(sent('/gmail/start').map(call => call.body), [{install: false, access: ['send']}]);
+  assert.deepEqual(sent('/gmail/settings').map(call => call.body), [{resources: ['owner@fixture.invalid'],
+    policies: {'gmail.read': {'owner@fixture.invalid': 'off'}, 'gmail.send': {'owner@fixture.invalid': 'ask'}}}], 'sending starts on "Ask me first", and reading stays off when Google was not asked for it');
+  await gmailCard.locator('details.permissions > summary').click();
+  await gmailCard.locator('fieldset summary').click();
+  assert.deepEqual(await gmailCard.locator('fieldset').getByLabel('Read and search email').locator('option').allTextContents(), ['Off']);
+  assert.equal(await gmailCard.locator('fieldset').getByLabel('Send email').inputValue(), 'ask');
+  note('Gmail connects through the customer\'s own Google app and starts by asking before each email');
+
+  const email = {provider: 'gmail', action: 'gmail.send', resource: 'owner@fixture.invalid', state: 'pending', created_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 1800};
+  const letter = {from: 'owner@fixture.invalid', to: ['b@fixture.invalid'], cc: [], bcc: ['hidden@fixture.invalid'], subject: 'Hello <img src=x>', body: 'Line one\nLine two', is_reply: false};
+  const question = {title: 'Allow Squire to use send_message?', message: '**To** b@fixture.invalid', choices: [{id: 'ALLOW_ONCE', label: 'Allow once'}, {id: 'ALLOW_TOOL_ALWAYS', label: 'Always allow'}, {id: 'DENY_ONCE', label: 'Deny'}]};
+  vault.approvals = [{...email, id: 'mail-1', preview: letter}, {...email, id: 'mail-2', preview: {...letter, google: question}}];
+  await page.evaluate(() => refresh());
+  const mails = page.locator('#action-approval-list .approval');
+  await mails.nth(1).waitFor();
+  for (const text of ['Gmail: Send email', 'b@fixture.invalid', 'hidden@fixture.invalid', 'Hello <img src=x>', 'Line one\nLine two', 'Starts a new conversation'])
+    assert.ok((await mails.first().textContent()).includes(text), 'email preview shows ' + text);
+  assert.deepEqual(await mails.first().getByRole('button').allTextContents(), ['Approve', 'Decline']);
+  assert.ok((await mails.nth(1).textContent()).includes('Allow Squire to use send_message?'));
+  assert.deepEqual(await mails.nth(1).getByRole('button').allTextContents(), ['Allow once', 'Always allow', 'Decline']);
+  await mails.nth(1).getByRole('button', {name: 'Always allow'}).click();
+  await page.locator('#notice', {hasText: 'Done.'}).waitFor();
+  assert.deepEqual(sent('/approvals/mail-2').map(call => call.body), [{decision: 'approve', choice: 'ALLOW_TOOL_ALWAYS'}]);
+  note('an email preview shows every recipient, and Google\'s own question is answered by the owner');
   await page.unroute('**/api/v1/connections**');
   await page.unroute('https://accounts.google.com/**');
 };
