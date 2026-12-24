@@ -48,6 +48,7 @@ module.exports = async function connectionsChecks(page, web, note) {
     }
     // Gmail: one mailbox, connected through the customer's own Google app.
     if (path === '/gmail/client') return route.fulfill({json: {saved: true}});
+    if (path === '/gmail/start' && vault.startFails) { vault.startFails = false; return route.fulfill({status: 503, json: {detail: 'fixture outage'}}); }
     if (path === '/gmail/start') return route.fulfill({json: {authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture-state'}});
     if (path === '/gmail/complete') {
       vault.connections = [{provider: 'gmail', identity: 'owner@fixture.invalid', status: 'connected', scopes: ['https://www.googleapis.com/auth/gmail.send'], version: 1, policies: {},
@@ -238,11 +239,17 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.getByText('Tick at least one thing').waitFor();
   assert.equal(sent('/gmail/client').length, 0);
   await gmailCard.getByLabel('Send email as me').check();
+  // The codes are saved but the sign-in cannot start: what was ticked must survive to the second try.
+  vault.startFails = true;
+  await gmailCard.getByRole('button', {name: 'Continue to Google'}).click();
+  await page.getByText('fixture outage').waitFor();
+  assert.equal(await gmailCard.getByLabel('Client secret').count(), 0);
+  assert.equal(await gmailCard.getByLabel('Read and search my email').isChecked(), false);
   await gmailCard.getByRole('button', {name: 'Continue to Google'}).click();
   await gmailCard.getByText('Connected as owner@fixture.invalid.').waitFor();
   await page.locator('#notice', {hasText: 'asks you before it sends any email'}).waitFor();
   assert.deepEqual(sent('/gmail/client').map(call => call.body), [{client_id: '1-a.apps.googleusercontent.com', client_secret: 'GOCSPX-fixture'}]);
-  assert.deepEqual(sent('/gmail/start').map(call => call.body), [{install: false, access: ['send']}]);
+  assert.deepEqual(sent('/gmail/start').map(call => call.body), Array(2).fill({install: false, access: ['send']}));
   assert.deepEqual(sent('/gmail/settings').map(call => call.body), [{resources: ['owner@fixture.invalid'],
     policies: {'gmail.read': {'owner@fixture.invalid': 'off'}, 'gmail.send': {'owner@fixture.invalid': 'ask'}}}], 'sending starts on "Ask me first", and reading stays off when Google was not asked for it');
   await gmailCard.locator('details.permissions > summary').click();

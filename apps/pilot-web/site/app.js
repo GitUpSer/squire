@@ -326,7 +326,11 @@ function gmailForm(data, saved) {
       }
       await startConnection('gmail', false, access);
     } catch (error) {
-      if (stored) await loadConnections('gmail').catch(() => {});
+      if (stored) {
+        await loadConnections('gmail').catch(() => {});
+        // The form was redrawn without the code fields; what the owner ticked still stands.
+        for (const box of document.querySelectorAll('[data-provider="gmail"] form input[type="checkbox"]')) box.checked = access.includes(box.value);
+      }
       if (owner === account?.account_id) notice(error.message, true);
     } finally { submit.disabled = false; }
   });
@@ -443,10 +447,11 @@ function renderConnections(data, focus) {
   // Leave the form alone while it has unsaved choices or the keyboard focus, unless the customer just acted on it.
   const force = focus && focus !== 'approvals';
   if (force || (cards !== renderedCards && !connectionsDirty && !$('connection-cards').contains(document.activeElement))) {
-    renderedCards = cards; connectionsDirty = false;
+    connectionsDirty = false;
     // Google shows the secret only once, so a redraw keeps the Gmail card while its codes are being typed.
     const gmail = document.querySelector('#connection-cards [data-provider="gmail"]');
     const typing = focus !== 'gmail' && [...(gmail?.querySelectorAll('[data-google-code]') || [])].some(box => box.value);
+    renderedCards = typing ? '' : cards; // a kept card still has to catch up later
     $('connection-cards').replaceChildren(...Object.keys(SERVICES).map(provider => provider === 'gmail' && typing ? gmail : serviceCard(provider, data)));
   }
   const approvals = JSON.stringify(data.approvals || []);
