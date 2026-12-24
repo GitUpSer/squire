@@ -31,8 +31,15 @@ module.exports = async function googleSignInChecks(page, web, note) {
   assert.ok(await button.isVisible(), 'a refused sign-in leaves both ways to try again');
   back = 'error=access_denied&state=fixture-state';
   await button.click();
-  await page.getByText('You were not signed in').waitFor();
+  await page.getByText('Google did not confirm the sign-in.').waitFor();
   assert.equal(completed.length, 1);
+  // Signed in from another tab meanwhile: the failure must still be said, not hidden behind that account.
+  signedIn = true;
+  await button.click();
+  await page.getByText('Signed in as owner@gmail.com').waitFor();
+  await page.getByText('Google did not confirm the sign-in.').waitFor();
+  signedIn = false;
+  await page.goto(web + '/dashboard');
 
   back = 'code=one-time&state=fixture-state'; accept = true;
   await button.click();

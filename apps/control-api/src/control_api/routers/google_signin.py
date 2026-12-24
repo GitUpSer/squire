@@ -63,7 +63,6 @@ def complete(body: Complete, request: Request, response: Response, session: Sess
     state, _, verifier = request.cookies.get(COOKIE, "").partition(".")
     if not verifier or not hmac.compare_digest(state.encode(), body.state.encode()):
         raise HTTPException(400, "This Google sign-in has expired. Try again.")
-    response.delete_cookie(COOKIE, path="/")
     answer = provider_call("POST", GOOGLE_TOKEN_URL, data={
         "client_id": client_id, "client_secret": client_secret, "code": body.code, "redirect_uri": redirect_uri(),
         "grant_type": "authorization_code", "code_verifier": verifier})
@@ -77,4 +76,5 @@ def complete(body: Complete, request: Request, response: Response, session: Sess
         raise HTTPException(409, f"Google cannot confirm {email} for us. Sign in with an email code instead.")
     if not may_sign_in(session, email, body.invitation, body.claim):
         raise HTTPException(403, f"There is no Squire account for {email}. Choose the Google account you signed up with, or use an email code.")
+    response.delete_cookie(COOKIE, path="/")
     return open_session(session, response, email)

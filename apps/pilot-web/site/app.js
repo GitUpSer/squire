@@ -539,7 +539,7 @@ action('google-button', async () => {
 // Back from Google after "Continue with Google". Runs before the first refresh, which then finds the new session.
 async function finishGoogleSignIn() {
   const back = oauthReturn; oauthReturn = null;
-  if (back.declined || !back.code || !back.state) throw new Error('You were not signed in because Google did not confirm it.');
+  if (back.declined || !back.code || !back.state) throw new Error('Google did not confirm the sign-in.');
   await api('/auth/google/complete', {code: back.code, state: back.state, invitation, claim});
 }
 action('claim-button', async () => {
@@ -565,6 +565,6 @@ action('logout-button', async () => { await api('/auth/logout', {}); signedOut()
   let failure;
   if (oauthReturn?.provider === 'signin') try { await finishGoogleSignIn(); } catch (error) { failure = error; }
   await refresh();
-  if (failure && !account) notice(failure.message, true);
+  if (failure) notice(failure.message, true);
 })();
 setInterval(() => { if (account && !document.hidden) refresh(); }, 10000);
