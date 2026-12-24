@@ -101,21 +101,43 @@ def invitation_for(session, email, token):
     if inv and inv.email==email and inv.state=="available" and as_aware(inv.expires_at)>utcnow(): return inv
     return None
 
+def may_sign_in(session, email, invitation, claim) -> bool:
+    """Whether this address has an account, or an invitation that entitles it to create one."""
+    account=session.exec(select(PilotAccount).where(PilotAccount.email==email)).first()
+    if account:
+        return account.state != "deleted"
+    return bool(
+        (get_settings().pilot_enabled and invitation_for(session, email, invitation))
+        or ownership_invitation_for(session, email, claim)
+    )
+
+def open_session(session, response, email) -> dict:
+    """Sign in the owner of a PROVEN email address, creating the account on a first visit."""
+    account_query = select(PilotAccount).where(PilotAccount.email == email)
+    account = session.exec(account_query).first()
+    if account is None:
+        try:
+            with session.begin_nested():
+                account = PilotAccount(id=secrets.token_hex(12), email=email)
+                session.add(account)
+        except IntegrityError:
+            # Separate valid codes for the same email can be verified concurrently.
+            account = session.exec(account_query).one_or_none()
+            if account is None:
+                raise
+    if account.state == "deleted":
+        raise HTTPException(400, "invalid or expired code")
+    token,csrf=issue_session(session,account.id)
+    response.set_cookie(COOKIE,token,httponly=True,secure=get_settings().pilot_cookie_secure,samesite="strict",max_age=604800,path="/")
+    return {"csrf_token":csrf,"account_id":account.id}
+
 @router.post("/auth/start")
 def auth_start(body: Login, request: Request, session: Session=Depends(get_session)):
     check_origin(request)
     limit(session,"auth-ip:"+(request.client.host if request.client else "unknown"),200)
     limit(session,"auth-email:"+body.email,5)
-    account=session.exec(select(PilotAccount).where(PilotAccount.email==body.email)).first()
-    if account:
-        eligible = account.state != "deleted"
-    else:
-        eligible = bool(
-            (get_settings().pilot_enabled and invitation_for(session, body.email, body.invitation))
-            or ownership_invitation_for(session, body.email, body.claim)
-        )
     challenge_id=secrets.token_urlsafe(24)
-    if eligible:
+    if may_sign_in(session, body.email, body.invitation, body.claim):
         code=f"{secrets.randbelow(100000000):08d}"
         row=PilotAuthChallenge(id=challenge_id,email=body.email,digest=digest("login",challenge_id+":"+code),expires_at=utcnow()+timedelta(minutes=10))
         session.add(row);session.commit()
@@ -134,25 +156,10 @@ def auth_verify(body: Verify, request: Request, response: Response, session: Ses
     if valid: row.consumed=True
     session.add(row);session.commit()
     if not valid: raise HTTPException(400,"invalid or expired code")
-    account_query = select(PilotAccount).where(PilotAccount.email == row.email)
-    account = session.exec(account_query).first()
-    if account is None:
-        if not get_settings().pilot_enabled and not ownership_invitation_for(session, row.email, body.claim):
-            raise HTTPException(400, "invalid or expired code")
-        try:
-            with session.begin_nested():
-                account = PilotAccount(id=secrets.token_hex(12), email=row.email)
-                session.add(account)
-        except IntegrityError:
-            # Separate valid codes for the same email can be verified concurrently.
-            account = session.exec(account_query).one_or_none()
-            if account is None:
-                raise
-    if account.state == "deleted":
+    known = session.exec(select(PilotAccount).where(PilotAccount.email == row.email)).first()
+    if known is None and not get_settings().pilot_enabled and not ownership_invitation_for(session, row.email, body.claim):
         raise HTTPException(400, "invalid or expired code")
-    token,csrf=issue_session(session,account.id)
-    response.set_cookie(COOKIE,token,httponly=True,secure=get_settings().pilot_cookie_secure,samesite="strict",max_age=604800,path="/")
-    return {"csrf_token":csrf,"account_id":account.id}
+    return open_session(session, response, row.email)
 
 @router.post("/auth/logout")
 def logout(request:Request,response:Response,account=Depends(account_session),session:Session=Depends(get_session)):
