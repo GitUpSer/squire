@@ -55,7 +55,7 @@ module.exports = async function connectionsChecks(page, web, note) {
       return route.fulfill({json: {connected: true}});
     }
     if (path === '/gmail/settings') { vault.connections[0].policies = body.policies; vault.connections[0].resources[0].selected = body.resources.length > 0; return route.fulfill({json: {ok: true}}); }
-    if (path === '/approvals/mail-1') { vault.approvals[0].preview.google = vault.approvals[1].preview.google; return route.fulfill({json: {state: 'pending', outcome: null, url: null}}); }
+    if (path === '/approvals/mail-1') { vault.approvals[0].preview.google = {...vault.approvals[1].preview.google, id: 'cd'.repeat(8)}; return route.fulfill({json: {state: 'pending', outcome: null, url: null}}); }
     if (path === '/approvals/mail-2') { vault.approvals = []; return route.fulfill({json: {state: 'done', outcome: 'done', url: null}}); }
     if (path === '/google_calendar/disconnect') { vault.connections = []; return route.fulfill({json: {disconnected: true, provider_revoked: true}}); }
     return route.fulfill({status: 404, json: {detail: 'unexpected connections request ' + path}});
@@ -227,6 +227,12 @@ module.exports = async function connectionsChecks(page, web, note) {
   assert.equal(await gmailCard.getByLabel('Client ID').inputValue(), '1-a.apps.googleusercontent.com');
   assert.equal(await gmailCard.getByLabel('Client secret').getAttribute('type'), 'password');
   await gmailCard.getByLabel('Client secret').fill('GOCSPX-fixture');
+  // Nor may a change to another service, while that service itself must still be redrawn.
+  await page.evaluate(() => { document.activeElement.blur(); return loadConnections('github'); });
+  vault.connections[0].status = 'reconnect_required';
+  await page.evaluate(() => { document.activeElement.blur(); return refresh(); });
+  await page.getByRole('button', {name: 'Reconnect GitHub'}).waitFor();
+  assert.equal(await gmailCard.getByLabel('Client secret').inputValue(), 'GOCSPX-fixture');
   for (const label of ['Read and search my email', 'Send email as me']) await gmailCard.getByLabel(label).uncheck();
   await gmailCard.getByRole('button', {name: 'Continue to Google'}).click();
   await page.getByText('Tick at least one thing').waitFor();
@@ -241,13 +247,15 @@ module.exports = async function connectionsChecks(page, web, note) {
     policies: {'gmail.read': {'owner@fixture.invalid': 'off'}, 'gmail.send': {'owner@fixture.invalid': 'ask'}}}], 'sending starts on "Ask me first", and reading stays off when Google was not asked for it');
   await gmailCard.locator('details.permissions > summary').click();
   await gmailCard.locator('fieldset summary').click();
+  await gmailCard.locator('summary', {hasText: 'Change Google permissions'}).click();
+  assert.equal(await gmailCard.getByLabel('Read and search my email').isChecked(), false, 'signing in again does not ask Google for more than before');
   assert.deepEqual(await gmailCard.locator('fieldset').getByLabel('Read and search email').locator('option').allTextContents(), ['Off']);
   assert.equal(await gmailCard.locator('fieldset').getByLabel('Send email').inputValue(), 'ask');
   note('Gmail connects through the customer\'s own Google app and starts by asking before each email');
 
   const email = {provider: 'gmail', action: 'gmail.send', resource: 'owner@fixture.invalid', state: 'pending', created_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 1800};
   const letter = {from: 'owner@fixture.invalid', to: ['b@fixture.invalid'], cc: [], bcc: ['hidden@fixture.invalid'], subject: 'Hello <img src=x>', body: 'Line one\nLine two', is_reply: false};
-  const question = {title: 'Allow Squire to use send_message?', message: '**To** b@fixture.invalid', choices: [{id: 'ALLOW_ONCE', label: 'Allow once'}, {id: 'ALLOW_TOOL_ALWAYS', label: 'Always allow'}, {id: 'DENY_ONCE', label: 'Deny'}]};
+  const question = {id: 'ab'.repeat(8), title: 'Allow Squire to use send_message?', message: '**To** b@fixture.invalid', choices: [{id: 'ALLOW_ONCE', label: 'Allow once'}, {id: 'ALLOW_TOOL_ALWAYS', label: 'Always allow'}, {id: 'DENY_ONCE', label: 'Deny'}]};
   vault.approvals = [{...email, id: 'mail-1', preview: letter}, {...email, id: 'mail-2', preview: {...letter, already_sent: true, google: question}}];
   await page.evaluate(() => refresh());
   const mails = page.locator('#action-approval-list .approval');
@@ -262,9 +270,12 @@ module.exports = async function connectionsChecks(page, web, note) {
   await page.locator('#notice', {hasText: 'Google also wants your answer'}).waitFor();
   await mails.first().getByRole('button', {name: 'Allow once'}).waitFor();
   assert.deepEqual(sent('/approvals/mail-1').map(call => call.body), [{decision: 'approve'}]);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'approval-mail-1', 'the owner is taken to the question');
+  const onScreen = await page.locator('#notice').boundingBox();
+  assert.ok(onScreen.y >= 0 && onScreen.y < page.viewportSize().height, 'the message is visible wherever the page is scrolled');
   await mails.nth(1).getByRole('button', {name: 'Always allow'}).click();
   await page.locator('#notice', {hasText: 'Done.'}).waitFor();
-  assert.deepEqual(sent('/approvals/mail-2').map(call => call.body), [{decision: 'approve', choice: 'ALLOW_TOOL_ALWAYS'}]);
+  assert.deepEqual(sent('/approvals/mail-2').map(call => call.body), [{decision: 'approve', choice: 'ALLOW_TOOL_ALWAYS', question: 'ab'.repeat(8)}]);
   note('an email preview shows every recipient, and Google\'s own question is answered by the owner');
   await page.unroute('**/api/v1/connections**');
   await page.unroute('https://accounts.google.com/**');
