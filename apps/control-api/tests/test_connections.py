@@ -266,6 +266,7 @@ def test_listing_passes_state_through_and_degrades_when_the_vault_is_down(conn):
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"connections": [], "approvals": [], "activity": [], "available": True, "providers": {
         "google_calendar": {"configured": True},
+        "gmail": {"configured": True, "redirect_uri": "http://testserver/dashboard"},
         "github": {"configured": True, "install_url": "https://github.com/apps/squire-test/installations/new"}}}
     for failure in (httpx.ConnectError("down"), httpx.Response(500), httpx.Response(401), httpx.Response(200, text="not json")):
         state.mock(side_effect=failure) if isinstance(failure, Exception) else state.mock(return_value=failure, side_effect=None)
@@ -484,3 +485,62 @@ def test_restricted_tokens_the_vault_hands_back_are_revoked_and_never_reach_the_
     # it back again on the next save. One failed call, not one timeout per token.
     assert response.status_code == 200 and response.json() == {"ok": True, "revoke_failed": True}
     assert len(deleted.calls) == before + 1
+
+
+@respx.mock
+def test_gmail_uses_the_customers_own_google_app_and_only_the_vault_sees_tokens(conn, caplog):
+    owner(conn)
+    caplog.set_level(logging.DEBUG)
+    saved = respx.put(vault() + "/v1/google-client").mock(return_value=httpx.Response(200, json={"ok": True}))
+    client = respx.get(vault() + "/v1/google-client").mock(return_value=httpx.Response(200, json={"client_id": None}))
+    exchanged = respx.post(vault() + "/v1/connections/gmail/exchange").mock(return_value=httpx.Response(200, json={"ok": True}))
+    google = respx.post(GOOGLE_TOKEN)
+
+    missing = conn.post("/v1/connections/gmail/start", json={})
+    assert missing.status_code == 409 and "Google app" in missing.json()["detail"]
+    codes = {"client_id": " 1-a.apps.googleusercontent.com ", "client_secret": "GOCSPX-THEIR-SECRET\n"}
+    assert conn.post("/v1/connections/gmail/client", json=codes, headers={"x-csrf-token": "wrong"}).status_code == 403
+    assert conn.post("/v1/connections/gmail/client", json=codes).json() == {"saved": True}
+    verify_signature(saved.calls.last.request, "tenant-a")
+    assert json.loads(saved.calls.last.request.content) == {"client_id": "1-a.apps.googleusercontent.com", "client_secret": "GOCSPX-THEIR-SECRET"}
+    saved.mock(return_value=httpx.Response(422, json={"error": "invalid google client"}))
+    assert "do not look right" in conn.post("/v1/connections/gmail/client", json=codes).json()["detail"]
+
+    client.mock(return_value=httpx.Response(200, json={"client_id": "1-a.apps.googleusercontent.com"}))
+    read, send = "https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"
+    url = urlsplit(conn.post("/v1/connections/gmail/start", json={"access": ["send"]}).json()["authorize_url"])
+    query = {key: values[0] for key, values in parse_qs(url.query).items()}
+    assert url.netloc == "accounts.google.com" and query["client_id"] == "1-a.apps.googleusercontent.com"
+    assert query["scope"].split() == ["openid", "email", send] and query["access_type"] == "offline"
+    assert conn.post("/v1/connections/gmail/start", json={"access": []}).status_code == 422
+    query = begin(conn, "gmail")[1]
+    assert set(query["scope"].split()) == {"openid", "email", read, send}
+
+    assert finish(conn, query["state"], provider="google_calendar").status_code == 400
+    assert finish(conn, query["state"], provider="gmail").json() == {"connected": True}
+    sent = json.loads(exchanged.calls.last.request.content)
+    assert sent["code"] == "provider-one-time-code" and sent["redirect_uri"] == "http://testserver/dashboard"
+    assert query["code_challenge"] == base64.urlsafe_b64encode(hashlib.sha256(sent["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+    assert finish(conn, query["state"], provider="gmail").status_code == 400  # single use
+    exchanged.mock(return_value=httpx.Response(409, json={"error": "sign-in failed"}))
+    failed = finish(conn, begin(conn, "gmail")[1]["state"], provider="gmail")
+    assert failed.status_code == 409 and "Try again" in failed.json()["detail"]
+    assert not google.called and "THEIR-SECRET" not in caplog.text
+
+    # The tenant's refresh route adds SQUIRE's secret; it must never act for a customer's own app.
+    assert conn.post("/v1/runtime/tenant-a/oauth/refresh", json={"provider": "gmail", "refresh_token": "x"},
+                     headers={"Authorization": "Bearer " + runtime_token("tenant-a", "control")}).status_code == 422
+    respx.post(vault() + "/v1/connections/gmail/disconnect").mock(return_value=httpx.Response(200, json={"ok": True, "revoke_token": "1//THEIRS"}))
+    revoked = respx.post("https://oauth2.googleapis.com/revoke").mock(return_value=httpx.Response(200))
+    assert conn.post("/v1/connections/gmail/disconnect", json={}).json() == {"disconnected": True, "provider_revoked": True}
+    assert parse_qs(revoked.calls.last.request.content.decode()) == {"token": ["1//THEIRS"]}
+
+
+@respx.mock
+def test_the_owners_answer_to_google_reaches_the_vault(conn):
+    owner(conn)
+    decided = respx.post(vault() + "/v1/approvals/approval-1").mock(return_value=httpx.Response(200, json={"state": "done"}))
+    for body, status in (({"decision": "approve", "choice": "DENY_ONCE"}, 422), ({"decision": "approve", "choice": "ALLOW_TOOL_ALWAYS"}, 200), ({"decision": "approve"}, 200)):
+        assert conn.post("/v1/connections/approvals/approval-1", json=body).status_code == status
+        if status == 200:
+            assert json.loads(decided.calls.last.request.content) == body

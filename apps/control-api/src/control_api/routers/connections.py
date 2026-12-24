@@ -1,8 +1,12 @@
-"""Calendar and GitHub connections for a customer's own private agent.
+"""Calendar, Gmail and GitHub connections for a customer's own private agent.
 
 Customer tokens pass through this process's memory on their way to the tenant's
 vault. They are never logged, never written to the database and never returned to
 the browser. Squire's own app secrets never leave this service.
+
+Gmail is different: the customer brings their own Google app ("Personal mode"), and
+the vault does that sign-in itself, so Gmail tokens never pass through here. Only the
+app's secret does, once, on its way from the dashboard to the vault.
 """
 from __future__ import annotations
 
@@ -32,7 +36,9 @@ from control_api.routers.pilot import Strict
 
 router = APIRouter(prefix="/v1", tags=["connections"])
 
-Provider = Literal["google_calendar", "github"]
+Provider = Literal["google_calendar", "github", "gmail"]
+SquireApp = Literal["google_calendar", "github"]  # the ones that use an app of Squire's
+GMAIL_ACCESS = {"read": "https://www.googleapis.com/auth/gmail.readonly", "send": "https://www.googleapis.com/auth/gmail.send"}
 CALENDAR_EVENTS = "https://www.googleapis.com/auth/calendar.events"
 # `openid email` only so the token response carries an id_token naming the account.
 GOOGLE_SCOPES = f"openid email {CALENDAR_EVENTS} https://www.googleapis.com/auth/calendar.calendarlist.readonly"
@@ -48,6 +54,14 @@ class Start(Strict):
     # GitHub only: begin at the app's install screen, where the customer picks the account and
     # repositories and GitHub then signs them in, instead of at a bare sign-in.
     install: bool = False
+    # Gmail only: what to ask Google for. Send-only never requests access to the inbox.
+    access: list[Literal["read", "send"]] = Field(default=["read", "send"], min_length=1, max_length=2)
+
+
+class GoogleClient(Strict):
+    """The customer's own Google app. Passed straight to their vault: never stored or logged here."""
+    client_id: str = Field(min_length=1, max_length=300)
+    client_secret: str = Field(min_length=1, max_length=300)
 
 
 class Complete(Strict):
@@ -62,10 +76,12 @@ class ConnectionSettings(Strict):
 
 class Decision(Strict):
     decision: Literal["approve", "deny"]
+    # Which of Google's own answers the owner pressed, when the vault passed on a question from Google.
+    choice: str | None = Field(default=None, pattern=r"^ALLOW_[A-Z_]{1,40}$")
 
 
 class Refresh(Strict):
-    provider: Provider
+    provider: SquireApp
     refresh_token: str = Field(min_length=1, max_length=4096)
 
 
@@ -140,10 +156,10 @@ def tokens(data: dict) -> dict:
 def revoke(provider: str, token: str | None) -> bool:
     """Withdraw a grant at the provider. Never raises: callers have already done their own part."""
     pair = credentials(provider)
-    if not token or not pair:
+    if not token or not (pair or provider == "gmail"):
         return False
     try:
-        if provider == "google_calendar":
+        if provider != "github":  # Google needs only the token itself
             result = provider_call("POST", "https://oauth2.googleapis.com/revoke", data={"token": token})
         else:
             result = provider_call("DELETE", f"https://api.github.com/applications/{pair[0]}/grant", auth=pair,
@@ -196,14 +212,34 @@ def revoke_restricted(answer: dict) -> bool:
     return True
 
 
+@router.post("/connections/gmail/client")
+def google_client(body: GoogleClient, account=Depends(current_account), session: Session = Depends(get_session)):
+    tenant = own_tenant(account, session)
+    limit(session, "google-client:" + account.id, 20)
+    try:
+        VaultClient(tenant).request("PUT", "/v1/google-client", {
+            "client_id": body.client_id.strip(), "client_secret": body.client_secret.strip()})
+    except HTTPException as exc:
+        if exc.status_code == 422:
+            raise HTTPException(422, "Those codes do not look right. Copy the Client ID and the Client secret from Google again.") from None
+        raise
+    return {"saved": True}
+
+
 @router.post("/connections/{provider}/start")
 def start(provider: Provider, body: Start, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
-    tenant_id = own_tenant(account, session).id
-    client_id, _ = configured(provider)
+    tenant = own_tenant(account, session)
+    tenant_id = tenant.id
+    if provider == "gmail":
+        client_id = VaultClient(tenant).request("GET", "/v1/google-client").get("client_id")
+        if not client_id:
+            raise HTTPException(409, "Set up your Google app first.")
+    else:
+        client_id, _ = configured(provider)
     account_id = account.id
     limit(session, "oauth-start:" + account_id, 20)
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-    google = provider == "google_calendar"
+    google = provider != "github"
     # Bound to this browser session, account, tenant and provider; only digests of the state are stored.
     session.add(PilotOAuthAttempt(
         id=secrets.token_hex(12), state_digest=digest("oauth-state", state),
@@ -214,7 +250,8 @@ def start(provider: Provider, body: Start, request: Request, account=Depends(cur
     if google:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         query.update({"response_type": "code", "access_type": "offline", "prompt": "consent",
-                      "include_granted_scopes": "false", "scope": GOOGLE_SCOPES,
+                      "include_granted_scopes": "false", "scope": GOOGLE_SCOPES if provider == "google_calendar" else " ".join(
+                          ["openid", "email", *(GMAIL_ACCESS[item] for item in dict.fromkeys(body.access))]),
                       "code_challenge": challenge, "code_challenge_method": "S256"})
         return {"authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(query)}
     slug = get_settings().github_app_slug
@@ -229,7 +266,7 @@ def start(provider: Provider, body: Start, request: Request, account=Depends(cur
 @router.post("/connections/{provider}/complete")
 def complete(provider: Provider, body: Complete, request: Request, account=Depends(current_account), session: Session = Depends(get_session)):
     tenant = own_tenant(account, session)
-    client_id, client_secret = configured(provider)
+    client_id, client_secret = ("", "") if provider == "gmail" else configured(provider)
     account_id, tenant_id = account.id, tenant.id
     limit(session, "oauth-complete:" + account_id, 30)
     state_digest = digest("oauth-state", body.state)
@@ -247,6 +284,15 @@ def complete(provider: Provider, body: Complete, request: Request, account=Depen
     verifier = session.exec(select(PilotOAuthAttempt).where(PilotOAuthAttempt.state_digest == state_digest)).one().verifier
     session.commit()
 
+    if provider == "gmail":
+        try:
+            VaultClient(tenant).request("POST", "/v1/connections/gmail/exchange", {
+                "code": body.code, "code_verifier": verifier, "redirect_uri": redirect_uri()})
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise HTTPException(409, "Google did not finish connecting. Try again, and leave the Gmail permissions ticked on Google's page.") from None
+            raise
+        return {"connected": True}
     form = {"client_id": client_id, "client_secret": client_secret, "code": body.code, "redirect_uri": redirect_uri()}
     if provider == "google_calendar":
         response = provider_call("POST", GOOGLE_TOKEN_URL, data={**form, "grant_type": "authorization_code", "code_verifier": verifier})
@@ -294,6 +340,8 @@ def connections(response: Response, account=Depends(current_account), session: S
     slug = get_settings().github_app_slug
     providers = {"providers": {
         "google_calendar": {"configured": bool(credentials("google_calendar"))},
+        # The customer pastes redirect_uri into the Google app they create.
+        "gmail": {"configured": bool(get_settings().vault_signing_key), "redirect_uri": redirect_uri()},
         "github": {"configured": bool(credentials("github")),
                    "install_url": f"https://github.com/apps/{slug}/installations/new" if slug else None}}}
     try:
@@ -331,7 +379,7 @@ def disconnect(provider: Provider, account=Depends(current_account), session: Se
 def decide(body: Decision, approval_id: str = Path(pattern=r"^[A-Za-z0-9_-]{1,100}$"),
            account=Depends(current_account), session: Session = Depends(get_session)):
     try:
-        return VaultClient(own_tenant(account, session)).request("POST", f"/v1/approvals/{approval_id}", body.model_dump())
+        return VaultClient(own_tenant(account, session)).request("POST", f"/v1/approvals/{approval_id}", body.model_dump(exclude_none=True))
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
             raise HTTPException(exc.status_code, "this request was already decided, cancelled or has expired") from None

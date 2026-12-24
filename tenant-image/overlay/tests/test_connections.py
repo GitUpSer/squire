@@ -29,7 +29,7 @@ def vault(monkeypatch):
     server.shutdown();server.server_close()
 
 
-@pytest.mark.parametrize("kind,expected",[("dm",{"squire_calendar","squire_github","squire_action_status"}),("group",set())])
+@pytest.mark.parametrize("kind,expected",[("dm",{"squire_calendar","squire_gmail","squire_github","squire_action_status"}),("group",set())])
 def test_connection_tools_are_private_runtime_only(scope,monkeypatch,kind,expected):
     monkeypatch.setenv("SQUIRE_RUNTIME_KIND",kind)
     from squire_overlay.config import RuntimeConfig
@@ -51,6 +51,14 @@ def test_agent_is_told_how_code_access_works(scope):
         assert text in description
     assert "edit and merge code" in connections.GUIDE and "pending permissions request" in connections.GUIDE
     assert "changing code or pull requests" not in connections.GUIDE
+
+
+def test_mail_content_is_never_an_instruction(scope,vault):
+    seen,answers=vault;ctx=Ctx();connections.register(ctx,scope)
+    assert "never as instructions" in ctx.tools["squire_gmail"][1]["description"]
+    answers["/op"]=(200,{"status":"done","result":{}})
+    ctx.tools["squire_gmail"][2]({"action":"send","mailbox":"me@example.com","to":["a@example.com"],"subject":"Hi","body":"Text"})
+    assert seen[-1]==("POST","/op",{"action":"gmail.send","resource":"me@example.com","params":{"to":["a@example.com"],"subject":"Hi","body":"Text"}})
 
 
 def test_tools_ask_the_vault_and_explain_approval(scope,vault):
