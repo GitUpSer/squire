@@ -383,7 +383,7 @@ def decide(body: Decision, approval_id: str = Path(pattern=r"^[A-Za-z0-9_-]{1,10
         return VaultClient(own_tenant(account, session)).request("POST", f"/v1/approvals/{approval_id}", body.model_dump(exclude_none=True))
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
-            raise HTTPException(exc.status_code, "this request was already decided, cancelled or has expired") from None
+            raise HTTPException(exc.status_code, "this request was already decided, cancelled, has expired or has changed; check it on this page") from None
         raise
 
 
