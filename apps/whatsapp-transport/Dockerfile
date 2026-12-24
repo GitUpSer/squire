@@ -35,9 +35,11 @@ COPY apps/whatsapp-transport/src ./src
 COPY apps/whatsapp-transport/wacli-release.json ./
 COPY apps/whatsapp-transport/scripts/entrypoint.py /usr/local/bin/transport-entrypoint.py
 COPY infra/install_age.py /tmp/install_age.py
-COPY infra/migrate_personal_agent.py infra/pilot_inventory.py infra/reconnect_whatsapp.py /opt/backup/
+# The service drops to uid 10001; without --chmod a private (0600) checkout breaks nightly backups.
+COPY --chmod=0644 infra/migrate_personal_agent.py infra/pilot_inventory.py infra/reconnect_whatsapp.py /opt/backup/
 RUN python /tmp/install_age.py && pip install --no-cache-dir -r requirements.lock && pip install --no-cache-dir --no-deps . \
     && useradd --uid 10001 --create-home transport && mkdir /data && chown transport:transport /data \
+    && setpriv --reuid=10001 --regid=10001 --clear-groups python -c 'import migrate_personal_agent, pilot_inventory' \
     && wacli --version
 USER root
 EXPOSE 8080
