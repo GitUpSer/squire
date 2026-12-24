@@ -116,15 +116,22 @@ async function loadApprovals() {
     $('approvals').append(card);
   }
 }
-// ---- Connected services (Calendar, GitHub). Server data is only ever placed with textContent. ----
+// ---- Connected services (Calendar, Gmail, GitHub). Server data is only ever placed with textContent. ----
 // actions: [id, label, write]. A write action can be held for approval ("Ask me first"); the rest are only Off or On.
 // github.code is deliberately not a write action: the agent pushes with git directly, so no single change can be paused.
 const SERVICES = {
   google_calendar: {name: 'Google Calendar', resources: 'calendars', actions: [['calendar.read_events', 'Read events'], ['calendar.create_event', 'Create events', true], ['calendar.invite_guests', 'Invite guests', true]]},
+  gmail: {name: 'Gmail', resources: 'mailboxes', actions: [['gmail.read', 'Read and search email'], ['gmail.send', 'Send email', true]],
+    note: 'Even with “Allow automatically”, Google sometimes wants your own yes before an email goes out. It then waits for you on this page.'},
   github: {name: 'GitHub', resources: 'repositories', actions: [['github.read', 'Read issues and pull requests'], ['github.update_issue', 'Update issue details', true], ['github.close_issue', 'Close or reopen issues', true], ['github.code', 'Edit and merge code']],
     note: 'Edit and merge code lets Squire push commits and open and merge pull requests in that repository without asking first. Protect important branches with GitHub’s branch protection rules.'}
 };
 const ACTION_LABELS = Object.fromEntries(Object.values(SERVICES).flatMap(service => service.actions.map(([id, label]) => [id, label])));
+// What Google itself was asked to allow. A Gmail action without its scope cannot be switched on here.
+const GMAIL_SCOPES = {'gmail.read': 'https://www.googleapis.com/auth/gmail.readonly', 'gmail.send': 'https://www.googleapis.com/auth/gmail.send'};
+const granted = (connection, action) => !GMAIL_SCOPES[action] || (connection.scopes || []).includes(GMAIL_SCOPES[action]);
+// Google's one-page "Personal mode" setup. isAgent must stay: without it Google refuses the app's requests.
+const GOOGLE_SETUP = 'https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true';
 // The only places a Connect button may send the browser, whatever the API answers.
 const AUTHORIZE_ORIGINS = ['https://accounts.google.com', 'https://github.com'];
 let connectionsDirty = false, renderedCards = '', renderedActionApprovals = '', renderedActivity = '';
@@ -145,8 +152,8 @@ function liveButton(label, className, handler) {
   return button;
 }
 // install: begin at GitHub's install screen (pick the account and repositories, then sign in) rather than a bare sign-in.
-async function startConnection(provider, install = false) {
-  const { authorize_url } = await api(`/connections/${provider}/start`, {install});
+async function startConnection(provider, install = false, access) {
+  const { authorize_url } = await api(`/connections/${provider}/start`, {install, ...(access && {access})});
   if (!AUTHORIZE_ORIGINS.includes(new URL(authorize_url).origin)) throw new Error('Unexpected sign-in address. Nothing was connected.');
   // The provider's redirect does not say which service it was for.
   sessionStorage.setItem('squire-oauth-provider', provider);
@@ -166,8 +173,10 @@ function saveChoices(provider, choices) {
   for (const [resource, modes] of choices) for (const [action, mode] of Object.entries(modes)) (policies[action] ||= {})[resource] = mode;
   return api(`/connections/${provider}/settings`, {resources: choices.map(([resource]) => resource), policies});
 }
-// The most a service allows. A first connection, and anything newly ticked, starts here.
-const allowAll = provider => Object.fromEntries(SERVICES[provider].actions.map(([action]) => [action, 'auto']));
+// A first connection, and anything newly ticked, starts with everything allowed, except sending email:
+// an inbox holds text from strangers, so the owner sees each email first unless they choose otherwise.
+const startMode = action => action === 'gmail.send' ? 'ask' : 'auto';
+const allowAll = (provider, connection) => Object.fromEntries(SERVICES[provider].actions.map(([action]) => [action, granted(connection, action) ? startMode(action) : 'off']));
 const awaitingDefaults = new Set();
 // Switch on everything for a first connection, once it has something to switch on. True when it did.
 async function applyDefaults(data) {
@@ -180,7 +189,7 @@ async function applyDefaults(data) {
     const usable = (connection.resources || []).filter(resource => resource.status !== 'access_removed');
     if (!usable.length) continue;
     awaitingDefaults.delete(provider);
-    await saveChoices(provider, usable.map(resource => [resource.id, allowAll(provider)]));
+    await saveChoices(provider, usable.map(resource => [resource.id, allowAll(provider, connection)]));
     applied = true;
   }
   return applied;
@@ -207,7 +216,8 @@ async function finishOAuth() {
     awaitingDefaults.add(back.provider);
     try { opened = await applyDefaults(await api('/connections')); } catch { /* the connection itself succeeded */ }
   }
-  notice(opened ? `${name} is connected and your Squire may use all of it. Open Permissions below to limit what it may do.` : `${name} is connected. Open Permissions below to choose what your Squire may use.`);
+  if (opened && back.provider === 'gmail') notice('Gmail is connected. Your Squire asks you before it sends any email. Open Permissions below to change that.');
+  else notice(opened ? `${name} is connected and your Squire may use all of it. Open Permissions below to limit what it may do.` : `${name} is connected. Open Permissions below to choose what your Squire may use.`);
 }
 // Which permission panels are open, so the 10-second refresh does not snap them shut.
 const openPanels = new Set();
@@ -262,9 +272,11 @@ function settingsForm(provider, connection, installUrl) {
     if (resource.status !== 'access_removed') boxes.push(box);
     for (const [action, label, write] of service.actions) {
       const field = el('label', label), select = el('select'); select.dataset.action = action;
-      for (const [value, text] of write ? [['off', 'Off'], ['ask', 'Ask me first'], ['auto', 'Allow automatically']] : [['off', 'Off'], ['auto', 'On']]) select.add(new Option(text, value));
+      const allowed = granted(connection, action);
+      if (!allowed) field.append(el('span', ' (not allowed at Google; use “Change Google permissions” below)', 'hint'));
+      for (const [value, text] of !allowed ? [['off', 'Off']] : write ? [['off', 'Off'], ['ask', 'Ask me first'], ['auto', 'Allow automatically']] : [['off', 'Off'], ['auto', 'On']]) select.add(new Option(text, value));
       // Something not yet ticked starts fully allowed when it is ticked; a ticked one shows what is in force.
-      select.value = connection.policies?.[action]?.[resource.id] || (resource.selected ? 'off' : 'auto');
+      select.value = connection.policies?.[action]?.[resource.id] || (resource.selected ? 'off' : startMode(action));
       if (select.selectedIndex < 0) select.value = 'off';
       field.append(select); options.append(field);
     }
@@ -277,6 +289,64 @@ function settingsForm(provider, connection, installUrl) {
   }
   return form;
 }
+// Gmail sign-in. Google has each person make their own private app; its two codes go to their Squire's vault.
+function gmailForm(data, saved) {
+  const connection = (data.connections || []).find(item => item.provider === 'gmail');
+  const form = el('form'), fields = [];
+  const input = (label, type) => {
+    const field = el('label', label), box = el('input');
+    box.type = type; box.required = true; box.autocomplete = 'off'; box.spellcheck = false; box.dataset.googleCode = '';
+    field.append(box); fields.push(box); return field;
+  };
+  if (!saved) {
+    const steps = el('ol'), address = data.providers?.gmail?.redirect_uri || '';
+    const open = el('li', 'In your own browser, signed in to the Google account you want to connect, '); open.append(safeLink(GOOGLE_SETUP, 'open Google’s setup page'), '. Any project and app name will do.');
+    const paste = el('li', 'Where Google asks for an “Authorized redirect URI”, paste this address:'); paste.append(el('code', address), liveButton('Copy address', 'quiet', async () => { await navigator.clipboard.writeText(address); notice('Copied.'); }));
+    steps.append(open, paste, el('li', 'Leave the type as “Web application” and leave “Use this client for an AI-powered agent” ticked. Accept Google’s terms and continue.'),
+      el('li', 'Google now shows a Client ID and a Client secret. It shows the secret only once, so copy both here before closing that page.'));
+    form.append(el('p', 'Google asks each person to create their own private app for this, once. It takes a few minutes. A work or school account may need its administrator’s permission.', 'hint'), steps, input('Client ID', 'text'), input('Client secret', 'password'));
+  }
+  const choices = [['read', 'Read and search my email'], ['send', 'Send email as me']].map(([value, label]) => {
+    const tick = el('label', null, 'check'), box = el('input'); box.type = 'checkbox'; box.value = value; box.checked = !connection || granted(connection, 'gmail.' + value);
+    tick.append(box, el('span', label)); form.append(tick); return box;
+  });
+  if (!saved && connection?.status === 'connected') form.append(el('p', 'A different Google app disconnects Gmail until you finish signing in again.', 'hint'));
+  form.append(el('p', 'Email your Squire reads is sent to the AI model it runs on, and your Squire may remember parts of it. You can disconnect at any time.', 'hint'));
+  const submit = el('button', 'Continue to Google', 'secondary'); form.append(submit);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const owner = account?.account_id, access = choices.filter(box => box.checked).map(box => box.value);
+    if (!access.length) return notice('Tick at least one thing your Squire may do with your email.', true);
+    submit.disabled = true; notice('');
+    let stored = false;
+    try {
+      if (!saved) {
+        await api('/connections/gmail/client', {client_id: fields[0].value, client_secret: fields[1].value});
+        stored = true; for (const box of fields) box.value = ''; // the vault has them now; do not keep the secret in the page
+      }
+      await startConnection('gmail', false, access);
+    } catch (error) {
+      if (stored) {
+        await loadConnections('gmail').catch(() => {});
+        // The form was redrawn without the code fields; what the owner ticked still stands.
+        for (const box of document.querySelectorAll('[data-provider="gmail"] form input[type="checkbox"]')) box.checked = access.includes(box.value);
+      }
+      if (owner === account?.account_id) notice(error.message, true);
+    } finally { submit.disabled = false; }
+  });
+  return form;
+}
+// The sign-in form, folded away behind `label`, with a way back to the setup steps once the codes are saved.
+function gmailSetup(data, label) {
+  const box = panel('gmail/setup', label), saved = !!data.google_client;
+  box.append(gmailForm(data, saved));
+  if (saved) {
+    const other = el('button', 'Enter the codes again or use a different Google app', 'quiet'); other.type = 'button';
+    other.addEventListener('click', () => { box.querySelector('form').replaceWith(gmailForm(data, false)); other.remove(); box.querySelector('input').focus(); });
+    box.append(other);
+  }
+  return box;
+}
 function serviceCard(provider, data) {
   const service = SERVICES[provider], info = data.providers?.[provider] || {};
   const connection = (data.connections || []).find(item => item.provider === provider);
@@ -285,13 +355,15 @@ function serviceCard(provider, data) {
   const connect = label => liveButton(label, 'secondary', () => startConnection(provider));
   const disconnect = () => liveButton('Disconnect', 'quiet', () => endConnection(provider));
   if (!data.available) status.textContent = 'Unavailable right now.';
-  else if (!connection && !info.configured) status.textContent = 'Not available yet.';
+  // An agent that has not been updated yet does not mention google_client at all.
+  else if (!connection && (!info.configured || (provider === 'gmail' && data.google_client == null))) status.textContent = 'Not available yet.';
   else if (!connection && provider === 'github') {
     status.textContent = 'Not connected. On GitHub you choose the account and the repositories your Squire may see. If GitHub shows Squire’s settings instead of bringing you back here, return to this page and use the second button.';
     card.append(liveButton('Connect GitHub', 'secondary', () => startConnection(provider, true)), liveButton('Squire is already installed on my GitHub', 'quiet', () => startConnection(provider)));
   }
+  else if (!connection && provider === 'gmail') { status.textContent = 'Not connected.'; card.append(gmailSetup(data, 'Connect Gmail')); }
   else if (!connection) { status.textContent = 'Not connected.'; card.append(connect('Connect ' + service.name)); }
-  else if (connection.status === 'reconnect_required') { status.textContent = `Reconnect required. ${service.name} no longer accepts your Squire’s access for ${connection.identity}.`; card.append(connect('Reconnect ' + service.name), disconnect()); }
+  else if (connection.status === 'reconnect_required') { status.textContent = `Reconnect required. ${service.name} no longer accepts your Squire’s access for ${connection.identity}.`; card.append(provider === 'gmail' ? gmailSetup(data, 'Reconnect Gmail') : connect('Reconnect ' + service.name), disconnect()); }
   else if (connection.status === 'awaiting_installation') {
     status.textContent = `Connected as ${connection.identity}. Awaiting organization approval: the Squire app is not yet installed on an account or organization you can use. `;
     const link = safeLink(info.install_url, 'Install or request the Squire app on GitHub'); if (link) status.append(link);
@@ -305,13 +377,20 @@ function serviceCard(provider, data) {
       const link = pending.url && safeLink(pending.url, 'Review on GitHub'); if (link?.origin === 'https://github.com') waiting.append(link);
       card.append(waiting);
     }
-    card.append(settingsForm(provider, connection, info.install_url), disconnect()); }
+    card.append(settingsForm(provider, connection, info.install_url));
+    if (provider === 'gmail') card.append(gmailSetup(data, 'Change Google permissions'));
+    card.append(disconnect()); }
   return card;
 }
 function previewRows(approval) {
   const preview = approval.preview && typeof approval.preview === 'object' ? {...approval.preview} : {}, rows = [];
   const take = (key, label, format = show) => { if (preview[key] != null) rows.push([label, format(preview[key])]); delete preview[key]; };
-  if (approval.provider === 'google_calendar') {
+  delete preview.google; // shown by approvalCard
+  if (approval.provider === 'gmail') {
+    take('from', 'From'); take('to', 'To'); take('cc', 'Cc'); take('bcc', 'Bcc'); take('subject', 'Subject'); take('body', 'Message');
+    take('already_sent', 'Careful', () => 'This exact email was already sent, or may have been, in the last hour. Approving sends it again.');
+    take('is_reply', 'Conversation', reply => reply ? 'Added to an existing conversation' : 'Starts a new conversation');
+  } else if (approval.provider === 'google_calendar') {
     take('calendar', 'Calendar'); take('title', 'Title'); take('start', 'Starts'); take('end', 'Ends'); take('time_zone', 'Time zone'); take('recurrence', 'Repeats'); take('location', 'Location'); take('description', 'Description'); take('guests', 'Guests');
     take('sends_invitations', 'Invitations', sent => sent ? 'Invitations will be sent to every guest' : 'No invitations will be sent');
   } else {
@@ -328,13 +407,29 @@ function approvalCard(approval) {
   const card = el('div', null, 'approval'), details = el('dl');
   card.append(el('h4', `${SERVICES[approval.provider]?.name || approval.provider}: ${ACTION_LABELS[approval.action] || approval.action}`));
   for (const [term, value] of previewRows(approval)) details.append(el('dt', term), el('dd', value));
+  // Google can ask a question of its own. Its answers, including "always" ones, are the owner's to pick.
+  const heading = card.querySelector('h4'); heading.tabIndex = -1; heading.id = 'approval-' + approval.id;
+  const google = approval.preview?.google, choices = (google?.choices || []).filter(choice => String(choice.id).startsWith('ALLOW_'));
+  if (google) {
+    const asks = el('dd');
+    // Google writes **bold** in its message; everything else is shown as it is.
+    String(google.message || '').split(/\*\*(.+?)\*\*/).forEach((part, index) => asks.append(index % 2 ? el('strong', part) : part));
+    if (google.title) asks.append('\n\n' + google.title);
+    details.append(el('dt', 'Google asks'), asks);
+  }
   card.append(details, el('p', `Expires ${when(approval.expires_at)}.`, 'hint'));
-  const outcomes = {done: 'Done.', denied: 'Declined. Nothing was changed.', failed: 'Approved, but the action failed.', stale: 'Not done: it changed after this preview was made. Ask your Squire to try again.', unknown: 'Approved, but the outcome could not be confirmed. Check before asking again.'};
-  for (const [decision, label, className] of [['approve', 'Approve', ''], ['deny', 'Decline', 'secondary']]) card.append(liveButton(label, className, async () => {
+  if (choices.length > 1) card.append(el('p', 'Google remembers an “always” answer for up to 90 days, and it covers more than this one request.', 'hint'));
+  const outcomes = {done: 'Done.', pending: 'Nothing has been done yet. Google also wants your answer: see “Google asks” below.', denied: 'Declined. Nothing was changed.', failed: 'Approved, but the action failed.', stale: 'Not done: it changed after this preview was made. Ask your Squire to try again.', unknown: 'Approved, but the outcome could not be confirmed. Check before asking again.'};
+  const answers = google ? choices.map(({id, label}, index) => ['approve', label, index ? 'secondary' : '', id]) : [['approve', 'Approve', '']];
+  for (const [decision, label, className, choice] of [...answers, ['deny', 'Decline', 'secondary']]) card.append(liveButton(label, className, async () => {
+    let result;
     try {
-      const result = await api('/connections/approvals/' + encodeURIComponent(approval.id), {decision});
-      notice(outcomes[result.state] || 'Recorded.', ['failed', 'stale', 'unknown'].includes(result.state));
-    } finally { await loadConnections('approvals').catch(() => {}); }
+      result = await api('/connections/approvals/' + encodeURIComponent(approval.id), {decision, ...(choice && {choice, question: google.id})});
+      notice(outcomes[result.state] || 'Recorded.', ['pending', 'failed', 'stale', 'unknown'].includes(result.state));
+    } finally {
+      await loadConnections('approvals').catch(() => {});
+      if (result?.state === 'pending') $('approval-' + approval.id)?.focus(); // the same card, now with Google's question
+    }
   }));
   return card;
 }
@@ -348,12 +443,16 @@ function renderConnections(data, focus) {
   $('connections').hidden = false;
   const status = data.available ? '' : 'Connected services are unavailable right now. This page keeps trying.';
   if ($('connections-status').textContent !== status) $('connections-status').textContent = status;
-  const cards = JSON.stringify([data.available, data.providers, data.connections]);
+  const cards = JSON.stringify([data.available, data.providers, data.connections, data.google_client]);
   // Leave the form alone while it has unsaved choices or the keyboard focus, unless the customer just acted on it.
   const force = focus && focus !== 'approvals';
   if (force || (cards !== renderedCards && !connectionsDirty && !$('connection-cards').contains(document.activeElement))) {
-    renderedCards = cards; connectionsDirty = false;
-    $('connection-cards').replaceChildren(...Object.keys(SERVICES).map(provider => serviceCard(provider, data)));
+    connectionsDirty = false;
+    // Google shows the secret only once, so a redraw keeps the Gmail card while its codes are being typed.
+    const gmail = document.querySelector('#connection-cards [data-provider="gmail"]');
+    const typing = focus !== 'gmail' && [...(gmail?.querySelectorAll('[data-google-code]') || [])].some(box => box.value);
+    renderedCards = typing ? '' : cards; // a kept card still has to catch up later
+    $('connection-cards').replaceChildren(...Object.keys(SERVICES).map(provider => provider === 'gmail' && typing ? gmail : serviceCard(provider, data)));
   }
   const approvals = JSON.stringify(data.approvals || []);
   if (approvals !== renderedActionApprovals) { renderedActionApprovals = approvals; $('action-approval-list').replaceChildren(...(data.approvals || []).map(approvalCard)); }
