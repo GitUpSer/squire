@@ -43,7 +43,8 @@
   <h2>Your account</h2>
   <ul>
     <li>Your <strong>email address</strong>, name and timezone, and when you accepted the pilot terms.</li>
-    <li>Your <strong>WhatsApp number</strong>, stored encrypted, if you connect one.</li>
+    <li>Your <strong>WhatsApp number</strong>, if you connect one. Our main copy is encrypted. Our WhatsApp
+        connection also keeps your number in its message records.</li>
     <li>If you use <strong>Continue with Google</strong>, we use only your email address from Google, to find
         your account. This gives Squire no access to your mail, calendar or files.</li>
     <li>Records that keep the service working and prevent abuse, such as when Squire was used, how much, and a scrambled form
@@ -54,10 +55,12 @@
   <ul>
     <li>Your messages and attachments, and Squire’s replies, pass through our messaging servers. The main
         copy there is encrypted and normally cleared about a day after the message is handled. A second, temporary
-        copy is normally cleared after about a week, but can take longer.</li>
+        copy, which we do not separately encrypt, is normally cleared after about a week, but can take longer.</li>
     <li>Records about delivery, such as message times and identifiers, are kept longer.</li>
     <li>If you add Squire to a group, it receives and briefly stores <strong>every message in that
-        group</strong>, including those not addressed to it. Please tell the other members.</li>
+        group</strong>, including those not addressed to it. Messages it responds to, or every message if that is how the group is
+        set up, also go to the AI provider and are kept in a separate agent for that group. Please
+        tell the other members.</li>
   </ul>
 
   <h2>Your agent</h2>
@@ -80,9 +83,10 @@
      requests, including the full text of an email waiting for your approval, are normally deleted after about a week.
      A short activity list stays on your dashboard.</p>
   <p>When you <strong>disconnect</strong> a service, we delete its sign-in from your agent and ask the
-     provider to cancel it. Anything your agent already saved stays until you delete it. You can also
+     provider to cancel it. Anything your agent already saved stays until you delete it. For Gmail, the codes
+     from your own Google app also stay, encrypted, until your agent is deleted. You can also
      remove access yourself in your <a href="https://myaccount.google.com/connections">Google</a> or
-     <a href="https://github.com/settings/applications">GitHub</a> settings.</p>
+     <a href="https://github.com/settings/apps/authorizations">GitHub</a> settings.</p>
 
   <h2>Google user data</h2>
   <p>Squire’s use and transfer of information received from Google APIs adheres to the
@@ -101,7 +105,11 @@
     <li><strong>WhatsApp</strong> or <strong>Telegram</strong> carries your messages.</li>
     <li><strong>Resend</strong> sends sign-in codes to your email address.</li>
     <li><strong>Google and GitHub</strong> receive the requests your agent makes in services you connect.</li>
-    <li><strong>Websites and search services</strong> your agent uses receive what it looks up or enters there.</li>
+    <li><strong>Search services</strong>, currently Exa, Parallel, Firecrawl or Keenable, receive your agent’s web
+        searches and the addresses of pages it reads. <strong>Websites</strong> it visits receive what it
+        enters there.</li>
+    <li><strong>Microsoft</strong> may receive the text of a reply that Squire speaks aloud, to turn it into audio.
+        Voice notes you send are turned into text on our own servers.</li>
   </ul>
   <p>We do not sell your information or share it for advertising. We may disclose it if the law requires it.</p>
 
@@ -113,14 +121,16 @@
   <h2>Keeping and deleting your information</h2>
   <ul>
     <li><strong>If you pause, or your trial ends,</strong> your agent stops but its data is kept, so you can
-        come back. Ask us if you want it deleted.</li>
+        come back. Ask us if you want it deleted. If you never send a first message, we delete your agent
+        after about a week.</li>
     <li><strong>If you delete your account</strong> in the dashboard, access ends at once and we then remove
         your agent and its storage. Some account and delivery records remain, including your email
         address. Email us to have those removed too.</li>
     <li><strong>Before deleting,</strong> disconnect Google and GitHub. Deleting your account does not cancel
         their access for you.</li>
     <li><strong>Backups</strong> are encrypted and normally kept for about 30 days, so deleted information can
-        remain in them for that long.</li>
+        remain in them for that long. Encrypted backups of a deleted agent may remain longer, but we
+        delete the key needed to read them.</li>
   </ul>
   <p>To see, correct or delete your information, or to leave the waitlist, email
      <a href="mailto:support@thesquire.co">support@thesquire.co</a> from the address you use with Squire.</p>
