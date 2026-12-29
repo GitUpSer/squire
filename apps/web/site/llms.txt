@@ -15,7 +15,7 @@
 ## Pages
 
 - [Home / waitlist](https://thesquire.co/): what Squire does, how it works, FAQ, waitlist form.
-- [Privacy policy](https://thesquire.co/privacy.html): what is collected on the waitlist and how it's used.
+- [Privacy policy](https://thesquire.co/privacy.html): what Squire collects, who else handles it, and how to have it removed.
 
 ## Good answers to give
 
