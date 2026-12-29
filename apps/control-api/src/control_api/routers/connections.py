@@ -148,6 +148,20 @@ def as_json(response: httpx.Response) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def id_claims(data: dict) -> dict:
+    """What Google says about the person who signed in; {} if the answer has no readable id_token.
+
+    Unverified decode is acceptable ONLY because this id_token arrived directly from
+    Google's token endpoint over TLS in this same response; it never passed through a browser.
+    """
+    try:
+        segment = data["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
 def tokens(data: dict) -> dict:
     expires = data.get("expires_in")
     return {"access_token": data["access_token"], "refresh_token": data.get("refresh_token"),
@@ -308,13 +322,9 @@ def complete(provider: Provider, body: Complete, request: Request, account=Depen
         # What the customer ACTUALLY granted: Google lets them untick individual permissions.
         if CALENDAR_EVENTS not in scopes:
             raise HTTPException(409, "Calendar access was not granted. Connect again and allow Squire to see and edit events.")
-        try:
-            # Unverified decode is acceptable ONLY because this id_token arrived directly from
-            # Google's token endpoint over TLS in this same response; it never passed through a browser.
-            segment = data["id_token"].split(".")[1]
-            identity = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))["email"]
-        except (KeyError, IndexError, ValueError, AttributeError, TypeError):
-            raise HTTPException(409, "the sign-in could not be completed; try connecting again") from None
+        identity = id_claims(data).get("email")
+        if not identity:
+            raise HTTPException(409, "the sign-in could not be completed; try connecting again")
     else:
         user = provider_call("GET", "https://api.github.com/user", headers={
             "Authorization": "Bearer " + data["access_token"], "Accept": "application/vnd.github+json"})

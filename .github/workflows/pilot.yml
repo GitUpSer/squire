@@ -54,7 +54,7 @@ jobs:
           PILOT_TEST_POSTGRES_URL: postgresql+psycopg://squire_test:test-only@127.0.0.1:5432/squire_test
           MESSAGING_TEST_DATABASE_URL: postgresql+psycopg://squire_test:test-only@127.0.0.1:5432/squire_test
         run: |
-          /tmp/pilot-control/bin/python -m pytest apps/control-api/tests/test_pilot.py apps/control-api/tests/test_pilot_postgres.py apps/control-api/tests/test_dashboard_account.py apps/control-api/tests/test_connections.py -q
+          /tmp/pilot-control/bin/python -m pytest apps/control-api/tests/test_pilot.py apps/control-api/tests/test_pilot_postgres.py apps/control-api/tests/test_dashboard_account.py apps/control-api/tests/test_connections.py apps/control-api/tests/test_google_signin.py -q
           /tmp/pilot-messaging/bin/python -m pytest apps/messaging/tests -q
           /tmp/pilot-transport/bin/python -m pytest apps/whatsapp-transport/tests -q
           LITELLM_LOCAL_MODEL_COST_MAP=True /tmp/pilot-proxy/bin/python -m pytest apps/trial-proxy/tests -q

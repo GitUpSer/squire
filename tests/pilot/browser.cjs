@@ -61,6 +61,7 @@ async function signup(browser,email,phone,name,{fromDashboard=false}={}){
     await anonymous.getByRole('heading',{name:'Your Squire dashboard'}).waitFor();
     await anonymous.getByRole('heading',{name:'Sign in to Squire'}).waitFor();
     assert.equal((await anonymous.request.get(web+'/api/v1/account')).status(),401);
+    await require('./google-signin.cjs')(anonymous,web,note);
     await anonymous.close();
     first=await signup(browser,'first@fixture.invalid','+15550000101','First Customer');
     await inject({chat_jid:first.jid,text:'My first trial request'});
